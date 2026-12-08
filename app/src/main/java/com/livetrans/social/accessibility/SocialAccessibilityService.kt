@@ -1,14 +1,18 @@
 package com.livetrans.social.accessibility
 
 import android.accessibilityservice.AccessibilityService
+import android.content.Context
 import android.content.Intent
 import android.graphics.Rect
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.util.DisplayMetrics
+import android.view.Display
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.annotation.RequiresApi
 import com.livetrans.social.model.RectBounds
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -88,17 +92,22 @@ object AccessibilityEventBus {
 
 class SocialAccessibilityService : AccessibilityService() {
 
+    @Volatile
+    private var windowContext: Context? = null
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         AccessibilityEventBus.attachService(this)
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        windowContext = null
         AccessibilityEventBus.detachService(this)
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        windowContext = null
         AccessibilityEventBus.detachService(this)
         super.onDestroy()
     }
@@ -241,32 +250,68 @@ class SocialAccessibilityService : AccessibilityService() {
     }
 
     private fun readScreenInsets(): ScreenInsets {
-        val windowManager = getSystemService(WindowManager::class.java)
-            ?: return ScreenInsets(0, 0, 0, 0)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val ctx = getOrCreateWindowContext()
+            val wm = ctx?.getSystemService(WindowManager::class.java)
+            if (wm != null) {
+                val metrics = wm.currentWindowMetrics
+                val bounds = metrics.bounds
+                val windowInsets = metrics.windowInsets
+                val statusTop = windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
+                val navBottom = windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars()).bottom
+                return ScreenInsets(
+                    screenWidth = bounds.width(),
+                    screenHeight = bounds.height(),
+                    statusBarHeight = statusTop,
+                    navBarHeight = navBottom
+                )
+            }
+            return fallbackScreenInsets()
+        }
 
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val metrics = windowManager.currentWindowMetrics
-            val bounds = metrics.bounds
-            val windowInsets = metrics.windowInsets
-            val statusTop = windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
-            val navBottom = windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars()).bottom
-            ScreenInsets(
-                screenWidth = bounds.width(),
-                screenHeight = bounds.height(),
-                statusBarHeight = statusTop,
-                navBarHeight = navBottom
-            )
-        } else {
-            val dm = DisplayMetrics()
+        val windowManager = getSystemService(WindowManager::class.java)
+            ?: return fallbackScreenInsets()
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        val display = windowManager.defaultDisplay
+        if (display != null) {
             @Suppress("DEPRECATION")
-            windowManager.defaultDisplay?.getRealMetrics(dm)
-            ScreenInsets(
+            display.getRealMetrics(dm)
+            return ScreenInsets(
                 screenWidth = dm.widthPixels,
                 screenHeight = dm.heightPixels,
                 statusBarHeight = readSystemDimenPx("status_bar_height"),
                 navBarHeight = readSystemDimenPx("navigation_bar_height")
             )
         }
+        return fallbackScreenInsets()
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun getOrCreateWindowContext(): Context? {
+        windowContext?.let { return it }
+        val displayManager = getSystemService(DisplayManager::class.java) ?: return null
+        val display = displayManager.getDisplay(Display.DEFAULT_DISPLAY) ?: return null
+        val created = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            createWindowContext(display, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, null)
+        } else {
+            createDisplayContext(display).createWindowContext(
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                null
+            )
+        }
+        windowContext = created
+        return created
+    }
+
+    private fun fallbackScreenInsets(): ScreenInsets {
+        val dm = resources.displayMetrics
+        return ScreenInsets(
+            screenWidth = dm.widthPixels,
+            screenHeight = dm.heightPixels,
+            statusBarHeight = readSystemDimenPx("status_bar_height"),
+            navBarHeight = readSystemDimenPx("navigation_bar_height")
+        )
     }
 
     private fun readSystemDimenPx(name: String): Int {
