@@ -1,0 +1,281 @@
+package com.livetrans.social.accessibility
+
+import android.accessibilityservice.AccessibilityService
+import android.content.Intent
+import android.graphics.Rect
+import android.os.Build
+import android.util.DisplayMetrics
+import android.view.WindowInsets
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import com.livetrans.social.model.RectBounds
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.lang.ref.WeakReference
+import java.util.concurrent.CopyOnWriteArraySet
+
+object AccessibilityEventBus {
+
+    fun interface EventListener {
+        fun onAccessibilityEvent(
+            isScroll: Boolean,
+            packageName: String,
+            nodesProvider: () -> List<NodeSnapshot>,
+            insets: ScreenInsets
+        )
+    }
+
+    data class WindowCapture(
+        val packageName: String,
+        val nodes: List<NodeSnapshot>,
+        val insets: ScreenInsets
+    )
+
+    private val _isServiceConnected = MutableStateFlow(false)
+    val isServiceConnected: StateFlow<Boolean> = _isServiceConnected.asStateFlow()
+
+    private val listeners = CopyOnWriteArraySet<EventListener>()
+    private val serviceLock = Any()
+
+    @Volatile
+    private var serviceRef: WeakReference<SocialAccessibilityService>? = null
+
+    fun addListener(listener: EventListener) {
+        listeners.add(listener)
+    }
+
+    fun removeListener(listener: EventListener) {
+        listeners.remove(listener)
+    }
+
+    fun hasListeners(): Boolean = listeners.isNotEmpty()
+
+    fun captureActiveWindow(): WindowCapture? {
+        val service = serviceRef?.get() ?: return null
+        return service.captureActiveWindow()
+    }
+
+    internal fun attachService(service: SocialAccessibilityService) {
+        synchronized(serviceLock) {
+            serviceRef = WeakReference(service)
+            _isServiceConnected.value = true
+        }
+    }
+
+    internal fun detachService(service: SocialAccessibilityService) {
+        synchronized(serviceLock) {
+            val current = serviceRef?.get()
+            if (current == null || current === service) {
+                serviceRef = null
+                _isServiceConnected.value = false
+            }
+        }
+    }
+
+    internal fun dispatchEvent(
+        isScroll: Boolean,
+        packageName: String,
+        nodesProvider: () -> List<NodeSnapshot>,
+        insets: ScreenInsets
+    ) {
+        for (listener in listeners) {
+            listener.onAccessibilityEvent(isScroll, packageName, nodesProvider, insets)
+        }
+    }
+}
+
+class SocialAccessibilityService : AccessibilityService() {
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        AccessibilityEventBus.attachService(this)
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        AccessibilityEventBus.detachService(this)
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        AccessibilityEventBus.detachService(this)
+        super.onDestroy()
+    }
+
+    override fun onInterrupt() {
+        // No persistent speech/feedback resources held.
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null) return
+        val eventType = event.eventType
+        if (eventType != AccessibilityEvent.TYPE_VIEW_SCROLLED &&
+            eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+            eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        ) {
+            return
+        }
+
+        if (!AccessibilityEventBus.hasListeners()) return
+
+        val packageName = event.packageName?.toString()?.takeIf { it.isNotBlank() }
+            ?: resolveActivePackageName()
+            ?: return
+
+        val isScroll = eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
+        val insets = readScreenInsets()
+
+        AccessibilityEventBus.dispatchEvent(
+            isScroll = isScroll,
+            packageName = packageName,
+            nodesProvider = { extractCurrentWindowNodes() },
+            insets = insets
+        )
+    }
+
+    internal fun captureActiveWindow(): AccessibilityEventBus.WindowCapture? {
+        val root = safeRootInActiveWindow() ?: return null
+        val nodes = ArrayList<NodeSnapshot>()
+        val packageName: String?
+        try {
+            packageName = root.packageName?.toString()?.takeIf { it.isNotBlank() }
+            collectNodes(root, depth = 0, out = nodes, tempRect = Rect(), recycleRootHere = false)
+        } finally {
+            recycleSafely(root)
+        }
+        val resolvedPkg = packageName ?: return null
+        return AccessibilityEventBus.WindowCapture(
+            packageName = resolvedPkg,
+            nodes = nodes,
+            insets = readScreenInsets()
+        )
+    }
+
+    private fun resolveActivePackageName(): String? {
+        val root = safeRootInActiveWindow() ?: return null
+        return try {
+            root.packageName?.toString()?.takeIf { it.isNotBlank() }
+        } finally {
+            recycleSafely(root)
+        }
+    }
+
+    private fun extractCurrentWindowNodes(): List<NodeSnapshot> {
+        val root = safeRootInActiveWindow() ?: return emptyList()
+        val nodes = ArrayList<NodeSnapshot>()
+        try {
+            collectNodes(root, depth = 0, out = nodes, tempRect = Rect(), recycleRootHere = false)
+        } finally {
+            recycleSafely(root)
+        }
+        return nodes
+    }
+
+    private fun safeRootInActiveWindow(): AccessibilityNodeInfo? {
+        return try {
+            rootInActiveWindow
+        } catch (_: SecurityException) {
+            null
+        } catch (_: IllegalStateException) {
+            null
+        }
+    }
+
+    private fun collectNodes(
+        node: AccessibilityNodeInfo,
+        depth: Int,
+        out: MutableList<NodeSnapshot>,
+        tempRect: Rect,
+        recycleRootHere: Boolean = true
+    ) {
+        try {
+            if (depth > MAX_TREE_DEPTH || out.size >= MAX_NODE_COUNT) return
+
+            val text = node.text?.toString()?.takeIf { it.isNotBlank() }
+            if (text != null) {
+                node.getBoundsInScreen(tempRect)
+                val className = node.className?.toString()
+                val isClickableButton = isButtonNode(node, className)
+                out.add(
+                    NodeSnapshot(
+                        text = text,
+                        bounds = RectBounds(tempRect.left, tempRect.top, tempRect.right, tempRect.bottom),
+                        className = className,
+                        viewIdResourceName = node.viewIdResourceName,
+                        isVisibleToUser = node.isVisibleToUser,
+                        isClickableButton = isClickableButton
+                    )
+                )
+            }
+
+            val childCount = node.childCount
+            for (i in 0 until childCount) {
+                if (out.size >= MAX_NODE_COUNT) break
+                val child = node.getChild(i) ?: continue
+                collectNodes(child, depth + 1, out, tempRect, recycleRootHere = true)
+            }
+        } finally {
+            if (recycleRootHere) {
+                recycleSafely(node)
+            }
+        }
+    }
+
+    private fun isButtonNode(node: AccessibilityNodeInfo, className: String?): Boolean {
+        if (className == null) return false
+        return className == "android.widget.Button" ||
+            className == "android.widget.ImageButton" ||
+            (node.isClickable && className.endsWith("Button"))
+    }
+
+    private fun recycleSafely(node: AccessibilityNodeInfo) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            try {
+                @Suppress("DEPRECATION")
+                node.recycle()
+            } catch (_: IllegalStateException) {
+                // Already recycled by framework.
+            }
+        }
+    }
+
+    private fun readScreenInsets(): ScreenInsets {
+        val windowManager = getSystemService(WindowManager::class.java)
+            ?: return ScreenInsets(0, 0, 0, 0)
+
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val metrics = windowManager.currentWindowMetrics
+            val bounds = metrics.bounds
+            val windowInsets = metrics.windowInsets
+            val statusTop = windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
+            val navBottom = windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars()).bottom
+            ScreenInsets(
+                screenWidth = bounds.width(),
+                screenHeight = bounds.height(),
+                statusBarHeight = statusTop,
+                navBarHeight = navBottom
+            )
+        } else {
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay?.getRealMetrics(dm)
+            ScreenInsets(
+                screenWidth = dm.widthPixels,
+                screenHeight = dm.heightPixels,
+                statusBarHeight = readSystemDimenPx("status_bar_height"),
+                navBarHeight = readSystemDimenPx("navigation_bar_height")
+            )
+        }
+    }
+
+    private fun readSystemDimenPx(name: String): Int {
+        val resId = resources.getIdentifier(name, "dimen", "android")
+        return if (resId > 0) resources.getDimensionPixelSize(resId) else 0
+    }
+
+    private companion object {
+        const val MAX_TREE_DEPTH = 64
+        const val MAX_NODE_COUNT = 2000
+    }
+}
