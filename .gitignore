@@ -1,5 +1,4 @@
 .worktrees/
-.superpowers/
 .gradle/
 build/
 **/build/
@@ -8,3 +7,4 @@ local.properties
 .idea/
 *.keystore
 *.jks
+.kotlin/
