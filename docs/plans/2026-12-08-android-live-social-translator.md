@@ -1,14 +1,12 @@
 # Android Live Social Translator Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-
 **Goal:** Build a lightweight Android app (Kotlin + Jetpack Compose) that live-translates foreign social media posts (e.g., Chinese on X/Twitter) as the user scrolls using `AccessibilityService` + offline Google ML Kit by default, with manual on-demand AI re-translation and an opt-in Image OCR toggle.
 
 **Architecture:** Clean modular Android app (`com.livetrans.social`) separated into pure-Kotlin testable domain/logic units (`model`, `translation`, `accessibility`, `ocr`, `overlay`, `session`) and thin Android framework adapters (`AccessibilityService`, `MediaProjection` foreground service, 2-layer `WindowManager` overlay, Compose Settings UI). Patterns for scroll-stop monitoring and floating Compose overlays draw from `ervareza/screen-translator` and `Tensorlong/screen-trans` without inheriting unused game/manga bloat.
 
 **Tech Stack:** Kotlin 2.0, Android Gradle Plugin 8.7+, Jetpack Compose (Material 3), Google ML Kit (`translate`, `language-id`, `text-recognition-chinese`), Jetpack DataStore, Android Keystore (AES-GCM), OkHttp 4, Kotlinx Serialization, Coroutines, JUnit 4 + Kotlinx Coroutines Test + Robolectric.
 
-**Spec:** [2026-12-08-android-live-social-translator-design.md](file:///d:/somthingfun/translate%20tool%20mobi/docs/superpowers/specs/2026-12-08-android-live-social-translator-design.md)
+**Spec:** [2026-12-08-android-live-social-translator-design.md](../specs/2026-12-08-android-live-social-translator-design.md)
 
 ## Global Constraints
 

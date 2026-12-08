@@ -1,5 +1,4 @@
 .worktrees/
-.superpowers/
 .gradle/
 build/
 **/build/
