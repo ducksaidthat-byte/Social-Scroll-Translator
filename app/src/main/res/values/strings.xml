@@ -2,4 +2,5 @@
 <resources>
     <string name="app_name">Live Social Translator</string>
     <string name="accessibility_service_description">Đọc văn bản bài đăng trên màn hình để dịch trực tiếp sang tiếng Việt (xử lý hoàn toàn trên thiết bị theo mặc định).</string>
+    <string name="tile_label">Dịch Live MXH</string>
 </resources>
