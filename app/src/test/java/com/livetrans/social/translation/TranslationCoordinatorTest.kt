@@ -155,6 +155,42 @@ class TranslationCoordinatorTest {
         assertEquals("vi:你好", result[0].translatedText)
     }
 
+    @Test
+    fun `live batch with MlKitTranslationEngine skips misclassified languages and undownloaded models without downloading`() = runTest {
+        val backend = object : MlKitTranslationEngine.Backend {
+            var downloads = 0
+            override suspend fun identifyLanguage(text: String): String = when (text) {
+                "noisy-id" -> "id"
+                "undownloaded-zh" -> "zh"
+                else -> "en"
+            }
+
+            override suspend fun translate(text: String, sourceLang: String, targetLang: String): String = "$targetLang:$text"
+            override suspend fun isModelDownloaded(langCode: String): Boolean = langCode in setOf("en", "vi")
+            override suspend fun downloadModel(langCode: String) {
+                downloads++
+            }
+            override suspend fun deleteModel(langCode: String) = Unit
+            override fun close() = Unit
+        }
+        val coordinator = TranslationCoordinator(
+            MlKitTranslationEngine(backend),
+            FakeAiTranslator(),
+            TranslationCache(10)
+        )
+
+        val result = coordinator.translateLiveBatch(
+            listOf(block("1", "noisy-id"), block("2", "undownloaded-zh"), block("3", "hello")),
+            AppConfig(),
+            1L
+        ) { 1L }!!
+
+        assertEquals(1, result.size)
+        assertEquals("3", result[0].block.id)
+        assertEquals("vi:hello", result[0].translatedText)
+        assertEquals(0, backend.downloads)
+    }
+
     private fun block(id: String, text: String): ScreenTextBlock {
         return ScreenTextBlock(
             id = id,

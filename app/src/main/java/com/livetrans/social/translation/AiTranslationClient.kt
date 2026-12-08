@@ -6,6 +6,7 @@ import com.livetrans.social.model.TranslationStyle
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -17,6 +18,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
@@ -188,6 +190,12 @@ class AiTranslationClient(
                 put("generationConfig", buildJsonObject {
                     put("temperature", 0.2)
                     put("responseMimeType", "application/json")
+                    val cleanModel = model.removePrefix("models/").lowercase(Locale.ROOT)
+                    if (cleanModel.startsWith("gemini-2.5-")) {
+                        put("thinkingConfig", buildJsonObject {
+                            put("thinkingBudget", 0)
+                        })
+                    }
                 })
             }
 
@@ -246,8 +254,16 @@ class AiTranslationClient(
                             cont.resume(CallResult.Failure(mapHttpError(res.code)))
                             return
                         }
-                        val body = res.body?.string().orEmpty()
-                        cont.resume(CallResult.Success(body))
+                        try {
+                            val body = res.body?.string().orEmpty()
+                            if (cont.isActive) {
+                                cont.resume(CallResult.Success(body))
+                            }
+                        } catch (e: IOException) {
+                            if (cont.isActive) {
+                                cont.resumeWithException(e)
+                            }
+                        }
                     }
                 }
             })
@@ -291,10 +307,13 @@ class AiTranslationClient(
         val firstCandidate = candidates.firstOrNull() as? JsonObject ?: return null
         val content = firstCandidate["content"] as? JsonObject ?: return null
         val parts = content["parts"] as? JsonArray ?: return null
-        val combined = parts.mapNotNull { part ->
+        val nonThoughtTexts = parts.mapNotNull { part ->
             val partObj = part as? JsonObject ?: return@mapNotNull null
+            val isThought = partObj["thought"]?.jsonPrimitiveOrNull()?.booleanOrNull == true
+            if (isThought) return@mapNotNull null
             (partObj["text"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-        }.joinToString("\n").trim()
+        }
+        val combined = nonThoughtTexts.joinToString("\n").trim()
         return combined.takeIf { it.isNotEmpty() }
     }
 

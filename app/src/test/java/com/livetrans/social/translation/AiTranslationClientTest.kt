@@ -6,13 +6,23 @@ import com.livetrans.social.model.TranslationStyle
 import java.io.IOException
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import okio.BufferedSource
+import okio.Source
+import okio.Timeout
+import okio.buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -239,6 +249,110 @@ class AiTranslationClientTest {
         val success = outcome as AiTranslationOutcome.Success
         assertEquals("Tuyệt đối điện ảnh", success.translatedText)
         assertEquals("Absolute cinema", success.slangNote)
+    }
+
+    @Test
+    fun `maps mid-body SocketTimeoutException and IOException to Vietnamese error without hanging`() = runTest {
+        var closedTimeoutBody = false
+        val timeoutClient = clientWithInterceptor { chain ->
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(throwingBody(SocketTimeoutException("Mid-body read timeout")) { closedTimeoutBody = true })
+                .build()
+        }
+        val timeoutOutcome = timeoutClient.translateSingle("你好", AppConfig(), apiKey = "valid-key")
+        assertTrue(timeoutOutcome is AiTranslationOutcome.Error)
+        assertTrue((timeoutOutcome as AiTranslationOutcome.Error).userMessageVi.contains("thời gian"))
+        assertTrue(closedTimeoutBody)
+
+        var closedIoBody = false
+        val ioClient = clientWithInterceptor { chain ->
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(throwingBody(IOException("Mid-body stream reset")) { closedIoBody = true })
+                .build()
+        }
+        val ioOutcome = ioClient.translateSingle("你好", AppConfig(), apiKey = "valid-key")
+        assertTrue(ioOutcome is AiTranslationOutcome.Error)
+        assertTrue((ioOutcome as AiTranslationOutcome.Error).userMessageVi.contains("kết nối"))
+        assertTrue(closedIoBody)
+    }
+
+    @Test
+    fun `filters out Gemini thought parts with decoy JSON and disables thinkingBudget on gemini-2_5`() = runTest {
+        var capturedBodyText: String? = null
+        val client = clientWithInterceptor { chain ->
+            val buffer = Buffer()
+            chain.request().body?.writeTo(buffer)
+            capturedBodyText = buffer.readUtf8()
+            jsonResponse(
+                chain.request(),
+                200,
+                """
+                {
+                  "candidates": [
+                    {
+                      "content": {
+                        "parts": [
+                          {
+                            "thought": true,
+                            "text": "Reasoning draft: maybe {\"translation\":\"SAI RỒI\",\"slang_note\":\"decoy\"}"
+                          },
+                          {
+                            "text": "{\"translation\":\"Đỉnh nóc kịch trần\",\"slang_note\":\"Tiếng lóng khen cực đỉnh\"}"
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+                """.trimIndent()
+            )
+        }
+
+        val outcome = client.translateSingle(
+            text = "绝绝子",
+            config = AppConfig(aiProvider = AiProvider.GEMINI, aiModel = "gemini-2.5-flash"),
+            apiKey = "gm-key"
+        )
+
+        assertTrue(outcome is AiTranslationOutcome.Success)
+        val success = outcome as AiTranslationOutcome.Success
+        assertEquals("Đỉnh nóc kịch trần", success.translatedText)
+        assertEquals("Tiếng lóng khen cực đỉnh", success.slangNote)
+
+        val requestJson = Json.parseToJsonElement(capturedBodyText!!).jsonObject
+        val thinkingBudget = requestJson["generationConfig"]!!
+            .jsonObject["thinkingConfig"]!!
+            .jsonObject["thinkingBudget"]!!
+            .jsonPrimitive.int
+        assertEquals(0, thinkingBudget)
+    }
+
+    private fun throwingBody(error: IOException, onClose: () -> Unit): ResponseBody {
+        return object : ResponseBody() {
+            override fun contentType() = "application/json".toMediaType()
+            override fun contentLength() = -1L
+            override fun source(): BufferedSource {
+                val failingSource = object : Source {
+                    override fun read(sink: Buffer, byteCount: Long): Long {
+                        throw error
+                    }
+
+                    override fun timeout(): Timeout = Timeout.NONE
+                    override fun close() {
+                        onClose()
+                    }
+                }
+                return failingSource.buffer()
+            }
+        }
     }
 
     private fun clientWithInterceptor(handler: (Interceptor.Chain) -> Response): AiTranslationClient {

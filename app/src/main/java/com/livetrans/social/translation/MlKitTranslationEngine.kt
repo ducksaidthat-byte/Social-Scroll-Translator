@@ -26,25 +26,28 @@ interface OfflineTranslator {
 
 /**
  * Offline language identification and translation powered by Google ML Kit.
- * Primarily supports zh, en, ja, ko -> vi without requiring network access once models are downloaded.
+ * Strictly gates translation to supported source languages (`zh`, `en`, `ja`, `ko` -> `vi`)
+ * and never triggers implicit model downloads during live translation.
  */
-class MlKitTranslationEngine : OfflineTranslator {
+class MlKitTranslationEngine internal constructor(
+    private val backend: Backend
+) : OfflineTranslator {
 
-    private val languageIdentifier: LanguageIdentifier by lazy {
-        LanguageIdentification.getClient()
+    constructor() : this(DefaultMlKitBackend())
+
+    internal interface Backend {
+        suspend fun identifyLanguage(text: String): String
+        suspend fun translate(text: String, sourceLang: String, targetLang: String): String
+        suspend fun isModelDownloaded(langCode: String): Boolean
+        suspend fun downloadModel(langCode: String)
+        suspend fun deleteModel(langCode: String)
+        fun close()
     }
-    private val modelManager: RemoteModelManager by lazy {
-        RemoteModelManager.getInstance()
-    }
-    private val downloadConditions: DownloadConditions by lazy {
-        DownloadConditions.Builder().build()
-    }
-    private val translators = ConcurrentHashMap<Pair<String, String>, Translator>()
 
     override suspend fun identifyLanguage(text: String): String {
         if (text.isBlank()) return UNDETERMINED
 
-        val identified = languageIdentifier.identifyLanguage(text).awaitResult()
+        val identified = backend.identifyLanguage(text)
         val normalized = normalizeLanguageTag(identified)
         return if (normalized == UNDETERMINED) {
             inferCjkScriptFallback(text)
@@ -54,77 +57,68 @@ class MlKitTranslationEngine : OfflineTranslator {
     }
 
     override suspend fun translate(text: String, sourceLang: String, targetLang: String): String {
-        val sourceTag = resolveTranslateLanguage(sourceLang)
-            ?: throw IllegalArgumentException("Unsupported source language: $sourceLang")
-        val targetTag = resolveTranslateLanguage(targetLang)
-            ?: throw IllegalArgumentException("Unsupported target language: $targetLang")
-
-        if (sourceTag == targetTag || text.isBlank()) {
+        val normalizedSource = normalizeLanguageTag(sourceLang)
+        val normalizedTarget = normalizeLanguageTag(targetLang)
+        if (normalizedSource == DEFAULT_TARGET_LANGUAGE && normalizedTarget == DEFAULT_TARGET_LANGUAGE) {
             return text
         }
 
-        val translator = getOrCreateTranslator(sourceTag, targetTag)
-        translator.downloadModelIfNeeded(downloadConditions).awaitCompletion()
-        return translator.translate(text).awaitResult()
+        val sourceTag = resolveSupportedSourceLanguage(normalizedSource)
+            ?: throw IllegalArgumentException("Unsupported source language: $sourceLang")
+        val targetTag = resolveSupportedTargetLanguage(normalizedTarget)
+            ?: throw IllegalArgumentException("Unsupported target language: $targetLang")
+
+        if (text.isBlank()) {
+            return text
+        }
+
+        if (!backend.isModelDownloaded(sourceTag) || !backend.isModelDownloaded(targetTag)) {
+            throw IllegalStateException("Offline model not downloaded for $sourceTag -> $targetTag")
+        }
+
+        return backend.translate(text, sourceTag, targetTag)
     }
 
     override suspend fun isModelDownloaded(langCode: String): Boolean {
-        val translateLang = resolveTranslateLanguage(langCode) ?: return false
-        val model = TranslateRemoteModel.Builder(translateLang).build()
-        return modelManager.isModelDownloaded(model).awaitResult()
+        val translateLang = resolveSupportedModelLanguage(langCode) ?: return false
+        return backend.isModelDownloaded(translateLang)
     }
 
     override suspend fun downloadModel(langCode: String) {
-        val translateLang = resolveTranslateLanguage(langCode)
+        val translateLang = resolveSupportedModelLanguage(langCode)
             ?: throw IllegalArgumentException("Unsupported language model: $langCode")
 
-        downloadSingleModel(translateLang)
-        if (translateLang != TranslateLanguage.VIETNAMESE) {
-            downloadSingleModel(TranslateLanguage.VIETNAMESE)
+        backend.downloadModel(translateLang)
+        val targetTag = resolveSupportedTargetLanguage(DEFAULT_TARGET_LANGUAGE)
+            ?: throw IllegalStateException("Unsupported target language: $DEFAULT_TARGET_LANGUAGE")
+        if (translateLang != targetTag) {
+            backend.downloadModel(targetTag)
         }
     }
 
     override suspend fun deleteModel(langCode: String) {
-        val translateLang = resolveTranslateLanguage(langCode)
+        val translateLang = resolveSupportedModelLanguage(langCode)
             ?: throw IllegalArgumentException("Unsupported language model: $langCode")
-
-        val iterator = translators.entries.iterator()
-        while (iterator.hasNext()) {
-            val entry = iterator.next()
-            if (entry.key.first == translateLang || entry.key.second == translateLang) {
-                entry.value.close()
-                iterator.remove()
-            }
-        }
-
-        val model = TranslateRemoteModel.Builder(translateLang).build()
-        modelManager.deleteDownloadedModel(model).awaitCompletion()
+        backend.deleteModel(translateLang)
     }
 
     fun close() {
-        translators.values.forEach { it.close() }
-        translators.clear()
-        languageIdentifier.close()
+        backend.close()
     }
 
-    private suspend fun downloadSingleModel(translateLang: String) {
-        val model = TranslateRemoteModel.Builder(translateLang).build()
-        modelManager.download(model, downloadConditions).awaitCompletion()
+    private fun resolveSupportedSourceLanguage(normalizedLang: String): String? {
+        if (normalizedLang !in SUPPORTED_SOURCE_SET) return null
+        return TranslateLanguage.fromLanguageTag(normalizedLang)
     }
 
-    private fun getOrCreateTranslator(sourceTag: String, targetTag: String): Translator {
-        return translators.computeIfAbsent(sourceTag to targetTag) { (src, dst) ->
-            val options = TranslatorOptions.Builder()
-                .setSourceLanguage(src)
-                .setTargetLanguage(dst)
-                .build()
-            Translation.getClient(options)
-        }
+    private fun resolveSupportedTargetLanguage(normalizedLang: String): String? {
+        if (normalizedLang != DEFAULT_TARGET_LANGUAGE) return null
+        return TranslateLanguage.fromLanguageTag(normalizedLang)
     }
 
-    private fun resolveTranslateLanguage(langCode: String): String? {
+    private fun resolveSupportedModelLanguage(langCode: String): String? {
         val normalized = normalizeLanguageTag(langCode)
-        if (normalized == UNDETERMINED) return null
+        if (normalized !in SUPPORTED_MODEL_SET) return null
         return TranslateLanguage.fromLanguageTag(normalized)
     }
 
@@ -150,27 +144,89 @@ class MlKitTranslationEngine : OfflineTranslator {
         return if (hasHan) "zh" else UNDETERMINED
     }
 
-    private suspend fun <T> Task<T>.awaitResult(): T = suspendCancellableCoroutine { cont ->
-        addOnSuccessListener { result ->
-            if (cont.isActive) cont.resume(result)
-        }
-        addOnFailureListener { exception ->
-            if (cont.isActive) cont.resumeWithException(exception)
-        }
-        addOnCanceledListener {
-            cont.cancel()
-        }
-    }
+    private class DefaultMlKitBackend : Backend {
 
-    private suspend fun Task<Void>.awaitCompletion(): Unit = suspendCancellableCoroutine { cont ->
-        addOnSuccessListener {
-            if (cont.isActive) cont.resume(Unit)
+        private val languageIdentifier: LanguageIdentifier by lazy {
+            LanguageIdentification.getClient()
         }
-        addOnFailureListener { exception ->
-            if (cont.isActive) cont.resumeWithException(exception)
+        private val modelManager: RemoteModelManager by lazy {
+            RemoteModelManager.getInstance()
         }
-        addOnCanceledListener {
-            cont.cancel()
+        private val downloadConditions: DownloadConditions by lazy {
+            DownloadConditions.Builder().build()
+        }
+        private val translators = ConcurrentHashMap<Pair<String, String>, Translator>()
+
+        override suspend fun identifyLanguage(text: String): String {
+            return languageIdentifier.identifyLanguage(text).awaitResult()
+        }
+
+        override suspend fun translate(text: String, sourceLang: String, targetLang: String): String {
+            val translator = getOrCreateTranslator(sourceLang, targetLang)
+            return translator.translate(text).awaitResult()
+        }
+
+        override suspend fun isModelDownloaded(langCode: String): Boolean {
+            val model = TranslateRemoteModel.Builder(langCode).build()
+            return modelManager.isModelDownloaded(model).awaitResult()
+        }
+
+        override suspend fun downloadModel(langCode: String) {
+            val model = TranslateRemoteModel.Builder(langCode).build()
+            modelManager.download(model, downloadConditions).awaitCompletion()
+        }
+
+        override suspend fun deleteModel(langCode: String) {
+            val iterator = translators.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                if (entry.key.first == langCode || entry.key.second == langCode) {
+                    entry.value.close()
+                    iterator.remove()
+                }
+            }
+            val model = TranslateRemoteModel.Builder(langCode).build()
+            modelManager.deleteDownloadedModel(model).awaitCompletion()
+        }
+
+        override fun close() {
+            translators.values.forEach { it.close() }
+            translators.clear()
+            languageIdentifier.close()
+        }
+
+        private fun getOrCreateTranslator(sourceTag: String, targetTag: String): Translator {
+            return translators.computeIfAbsent(sourceTag to targetTag) { (src, dst) ->
+                val options = TranslatorOptions.Builder()
+                    .setSourceLanguage(src)
+                    .setTargetLanguage(dst)
+                    .build()
+                Translation.getClient(options)
+            }
+        }
+
+        private suspend fun <T> Task<T>.awaitResult(): T = suspendCancellableCoroutine { cont ->
+            addOnSuccessListener { result ->
+                if (cont.isActive) cont.resume(result)
+            }
+            addOnFailureListener { exception ->
+                if (cont.isActive) cont.resumeWithException(exception)
+            }
+            addOnCanceledListener {
+                cont.cancel()
+            }
+        }
+
+        private suspend fun Task<Void>.awaitCompletion(): Unit = suspendCancellableCoroutine { cont ->
+            addOnSuccessListener {
+                if (cont.isActive) cont.resume(Unit)
+            }
+            addOnFailureListener { exception ->
+                if (cont.isActive) cont.resumeWithException(exception)
+            }
+            addOnCanceledListener {
+                cont.cancel()
+            }
         }
     }
 
@@ -178,5 +234,7 @@ class MlKitTranslationEngine : OfflineTranslator {
         private const val UNDETERMINED = LanguageIdentifier.UNDETERMINED_LANGUAGE_TAG
         val SUPPORTED_SOURCE_LANGUAGES: List<String> = listOf("zh", "en", "ja", "ko")
         const val DEFAULT_TARGET_LANGUAGE: String = "vi"
+        private val SUPPORTED_SOURCE_SET: Set<String> = SUPPORTED_SOURCE_LANGUAGES.toSet()
+        private val SUPPORTED_MODEL_SET: Set<String> = SUPPORTED_SOURCE_SET + DEFAULT_TARGET_LANGUAGE
     }
 }
