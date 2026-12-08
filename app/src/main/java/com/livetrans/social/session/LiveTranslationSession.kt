@@ -46,7 +46,6 @@ class LiveTranslationSession(
 
     private val stateLock = Any()
 
-    @Volatile
     private var latestConfig: AppConfig = (configFlow as? StateFlow<AppConfig>)?.value ?: AppConfig()
 
     private val _isLiveActive = MutableStateFlow(false)
@@ -97,11 +96,11 @@ class LiveTranslationSession(
                 activeCaptureJob = null
                 aiRetranslateJob = null
                 oneShotAiJob = null
+                scrollDebouncer.cancelPending()
+                overlaySink.hideCards()
+                overlaySink.dismissDetailPopup()
             }
             jobsToCancel.forEach { it?.cancel() }
-            scrollDebouncer.cancelPending()
-            overlaySink.hideCards()
-            overlaySink.dismissDetailPopup()
         } else {
             synchronized(stateLock) {
                 if (!_isLiveActive.value) {
@@ -119,13 +118,11 @@ class LiveTranslationSession(
         nodesProvider: () -> List<NodeSnapshot>,
         insets: ScreenInsets
     ) {
-        if (!_isLiveActive.value) return
+        val jobsToCancel: List<Job?>
+        synchronized(stateLock) {
+            if (!_isLiveActive.value) return
 
-        val config = latestConfig
-        if (packageName !in config.allowedPackages) {
-            val jobsToCancel: List<Job?>
-            synchronized(stateLock) {
-                if (!_isLiveActive.value) return
+            if (packageName !in latestConfig.allowedPackages) {
                 sessionEpoch++
                 oneShotEpoch++
                 pendingCapture = null
@@ -135,60 +132,45 @@ class LiveTranslationSession(
                 jobsToCancel = listOf(activeCaptureJob, oneShotAiJob)
                 activeCaptureJob = null
                 oneShotAiJob = null
-            }
-            jobsToCancel.forEach { it?.cancel() }
-            scrollDebouncer.cancelPending()
-            overlaySink.hideCards()
-            return
-        }
-
-        val jobsToCancel: List<Job?>
-        synchronized(stateLock) {
-            if (!_isLiveActive.value) return
-            if (currentAppPackage != packageName) {
-                currentAppPackage = packageName
-                hintShownInCurrentAppSession = false
-            }
-            sessionEpoch++
-            pendingCapture = PendingCapture(
-                packageName = packageName,
-                nodesProvider = nodesProvider,
-                insets = insets
-            )
-            if (isScroll) {
-                oneShotEpoch++
-                currentBlocks = emptyList()
-                jobsToCancel = listOf(activeCaptureJob, oneShotAiJob)
-                oneShotAiJob = null
+                scrollDebouncer.cancelPending()
+                overlaySink.hideCards()
             } else {
-                jobsToCancel = listOf(activeCaptureJob)
+                val switchedApp = currentAppPackage != null && currentAppPackage != packageName
+                if (currentAppPackage != packageName) {
+                    currentAppPackage = packageName
+                    hintShownInCurrentAppSession = false
+                }
+                sessionEpoch++
+                pendingCapture = PendingCapture(
+                    packageName = packageName,
+                    nodesProvider = nodesProvider,
+                    insets = insets
+                )
+                if (isScroll || switchedApp) {
+                    oneShotEpoch++
+                    currentBlocks = emptyList()
+                    jobsToCancel = listOf(activeCaptureJob, oneShotAiJob)
+                    oneShotAiJob = null
+                    overlaySink.hideCards()
+                } else {
+                    jobsToCancel = listOf(activeCaptureJob)
+                }
+                activeCaptureJob = null
+                scrollDebouncer.onScrollOrContentChange(isScrollEvent = isScroll)
             }
-            activeCaptureJob = null
         }
         jobsToCancel.forEach { it?.cancel() }
-
-        if (isScroll) {
-            overlaySink.hideCards()
-        }
-        scrollDebouncer.onScrollOrContentChange(isScrollEvent = isScroll)
     }
 
     fun onToggleOriginal(blockId: String) {
-        val updatedList: List<TranslatedBlock>?
         synchronized(stateLock) {
             val index = currentBlocks.indexOfFirst { it.block.id == blockId }
-            if (index < 0) {
-                updatedList = null
-            } else {
-                val mutable = currentBlocks.toMutableList()
-                val existing = mutable[index]
-                mutable[index] = existing.copy(showingOriginal = !existing.showingOriginal)
-                currentBlocks = mutable.toList()
-                updatedList = currentBlocks
-            }
-        }
-        if (updatedList != null) {
-            overlaySink.renderCards(updatedList, latestConfig.overlayAppearance)
+            if (index < 0) return
+            val mutable = currentBlocks.toMutableList()
+            val existing = mutable[index]
+            mutable[index] = existing.copy(showingOriginal = !existing.showingOriginal)
+            currentBlocks = mutable.toList()
+            overlaySink.renderCards(currentBlocks, latestConfig.overlayAppearance)
         }
     }
 
@@ -198,13 +180,12 @@ class LiveTranslationSession(
         synchronized(stateLock) {
             prevJob = aiRetranslateJob
             requestEpoch = ++aiRetranslateEpoch
+            overlaySink.showDetailPopup(block, isLoadingAi = true, errorMessage = null)
         }
         prevJob?.cancel()
 
-        overlaySink.showDetailPopup(block, isLoadingAi = true, errorMessage = null)
-
         val job = scope.launch(start = CoroutineStart.LAZY) {
-            val config = latestConfig
+            val config = synchronized(stateLock) { latestConfig }
             val (updated, errorMsg) = coordinator.retranslateSingleWithAi(
                 existing = block,
                 config = config,
@@ -212,26 +193,17 @@ class LiveTranslationSession(
             )
             ensureActive()
 
-            var blocksToRender: List<TranslatedBlock>? = null
-            val shouldPublishPopup = synchronized(stateLock) {
-                if (aiRetranslateEpoch != requestEpoch) {
-                    false
-                } else {
-                    if (errorMsg == null) {
-                        val index = currentBlocks.indexOfFirst { it.block.id == block.block.id }
-                        if (index >= 0) {
-                            val mutable = currentBlocks.toMutableList()
-                            mutable[index] = updated
-                            currentBlocks = mutable.toList()
-                            blocksToRender = currentBlocks
-                        }
+            synchronized(stateLock) {
+                if (aiRetranslateEpoch != requestEpoch) return@synchronized
+                if (errorMsg == null) {
+                    val index = currentBlocks.indexOfFirst { it.block.id == block.block.id }
+                    if (index >= 0) {
+                        val mutable = currentBlocks.toMutableList()
+                        mutable[index] = updated
+                        currentBlocks = mutable.toList()
+                        overlaySink.renderCards(currentBlocks, latestConfig.overlayAppearance)
                     }
-                    true
                 }
-            }
-
-            if (shouldPublishPopup) {
-                blocksToRender?.let { overlaySink.renderCards(it, latestConfig.overlayAppearance) }
                 overlaySink.showDetailPopup(updated, isLoadingAi = false, errorMessage = errorMsg)
             }
         }
@@ -254,22 +226,16 @@ class LiveTranslationSession(
         synchronized(stateLock) {
             snapshotBlocks = currentBlocks.toList()
             if (snapshotBlocks.isEmpty()) {
-                prevJob = null
-                requestEpoch = -1L
-            } else {
-                prevJob = oneShotAiJob
-                requestEpoch = ++oneShotEpoch
+                overlaySink.showHintToast(NO_BLOCKS_FOR_AI_HINT_VI)
+                return
             }
-        }
-
-        if (snapshotBlocks.isEmpty()) {
-            overlaySink.showHintToast(NO_BLOCKS_FOR_AI_HINT_VI)
-            return
+            prevJob = oneShotAiJob
+            requestEpoch = ++oneShotEpoch
         }
         prevJob?.cancel()
 
         val job = scope.launch(start = CoroutineStart.LAZY) {
-            val config = latestConfig
+            val config = synchronized(stateLock) { latestConfig }
             val (updatedBlocks, errorMsg) = coordinator.translateScreenBatchWithAi(
                 existing = snapshotBlocks,
                 config = config,
@@ -277,19 +243,13 @@ class LiveTranslationSession(
             )
             ensureActive()
 
-            val shouldApply = synchronized(stateLock) {
+            synchronized(stateLock) {
                 if (oneShotEpoch == requestEpoch && updatedBlocks.isNotEmpty()) {
                     currentBlocks = updatedBlocks
-                    true
-                } else {
-                    false
-                }
-            }
-
-            if (shouldApply) {
-                overlaySink.renderCards(updatedBlocks, latestConfig.overlayAppearance)
-                if (!errorMsg.isNullOrBlank()) {
-                    overlaySink.showHintToast(errorMsg)
+                    overlaySink.renderCards(updatedBlocks, latestConfig.overlayAppearance)
+                    if (!errorMsg.isNullOrBlank()) {
+                        overlaySink.showHintToast(errorMsg)
+                    }
                 }
             }
         }
@@ -306,19 +266,13 @@ class LiveTranslationSession(
     }
 
     private fun onConfigUpdated(config: AppConfig) {
-        val previous = latestConfig
-        latestConfig = config
-        if (!_isLiveActive.value) return
-
-        val blocksToRefresh = synchronized(stateLock) {
+        synchronized(stateLock) {
+            val previous = latestConfig
+            latestConfig = config
+            if (!_isLiveActive.value) return
             if (currentBlocks.isNotEmpty() && previous.overlayAppearance != config.overlayAppearance) {
-                currentBlocks
-            } else {
-                null
+                overlaySink.renderCards(currentBlocks, config.overlayAppearance)
             }
-        }
-        if (blocksToRefresh != null) {
-            overlaySink.renderCards(blocksToRefresh, config.overlayAppearance)
         }
     }
 
@@ -332,9 +286,9 @@ class LiveTranslationSession(
             jobsToCancel = listOf(activeCaptureJob, oneShotAiJob)
             activeCaptureJob = null
             oneShotAiJob = null
+            overlaySink.hideCards()
         }
         jobsToCancel.forEach { it?.cancel() }
-        overlaySink.hideCards()
     }
 
     private fun handleCaptureReady(generationId: Long) {
@@ -373,7 +327,7 @@ class LiveTranslationSession(
         expectedEpoch: Long,
         snapshot: PendingCapture
     ) {
-        val config = latestConfig
+        val config = synchronized(stateLock) { latestConfig }
         currentCoroutineContext().ensureActive()
         if (!isCaptureStillValid(generationId, expectedEpoch, snapshot.packageName)) return
 
@@ -398,19 +352,14 @@ class LiveTranslationSession(
             !config.imageOcrEnabled &&
             postBlocks.isEmpty()
         ) {
-            val shouldToast = synchronized(stateLock) {
+            synchronized(stateLock) {
                 if (isCaptureStillValidLocked(generationId, expectedEpoch, snapshot.packageName) &&
                     currentAppPackage == snapshot.packageName &&
                     !hintShownInCurrentAppSession
                 ) {
                     hintShownInCurrentAppSession = true
-                    true
-                } else {
-                    false
+                    overlaySink.showHintToast(ZERO_NODE_OCR_HINT_VI)
                 }
-            }
-            if (shouldToast) {
-                overlaySink.showHintToast(ZERO_NODE_OCR_HINT_VI)
             }
         }
 
@@ -456,26 +405,20 @@ class LiveTranslationSession(
         currentCoroutineContext().ensureActive()
         if (!isCaptureStillValid(generationId, expectedEpoch, snapshot.packageName)) return
 
-        val appearance = latestConfig.overlayAppearance
         if (translated.isEmpty()) {
             hideCardsIfCaptureValid(generationId, expectedEpoch, snapshot.packageName)
         } else {
             var staleOneShotJob: Job? = null
-            val shouldRender = synchronized(stateLock) {
+            synchronized(stateLock) {
                 if (isCaptureStillValidLocked(generationId, expectedEpoch, snapshot.packageName)) {
                     oneShotEpoch++
                     staleOneShotJob = oneShotAiJob
                     oneShotAiJob = null
                     currentBlocks = translated
-                    true
-                } else {
-                    false
+                    overlaySink.renderCards(translated, latestConfig.overlayAppearance)
                 }
             }
             staleOneShotJob?.cancel()
-            if (shouldRender) {
-                overlaySink.renderCards(translated, appearance)
-            }
         }
     }
 
@@ -484,16 +427,11 @@ class LiveTranslationSession(
         expectedEpoch: Long,
         packageName: String
     ) {
-        val shouldHide = synchronized(stateLock) {
+        synchronized(stateLock) {
             if (isCaptureStillValidLocked(generationId, expectedEpoch, packageName)) {
                 currentBlocks = emptyList()
-                true
-            } else {
-                false
+                overlaySink.hideCards()
             }
-        }
-        if (shouldHide) {
-            overlaySink.hideCards()
         }
     }
 

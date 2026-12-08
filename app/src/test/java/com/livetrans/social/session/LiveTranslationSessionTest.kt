@@ -18,16 +18,21 @@ import com.livetrans.social.translation.AiTranslator
 import com.livetrans.social.translation.OfflineTranslator
 import com.livetrans.social.translation.TranslationCache
 import com.livetrans.social.translation.TranslationCoordinator
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -540,6 +545,155 @@ class LiveTranslationSessionTest {
         assertEquals(2, fakeSink.renderCount)
     }
 
+    @Test
+    fun `switching directly between two allowlisted apps with isScroll false hides cards immediately and cancels in-flight jobs before new app settles`() = runTest {
+        val aiGate = CompletableDeferred<Unit>()
+        var aiCalls = 0
+        val ai = object : AiTranslator {
+            override suspend fun translateSingle(text: String, config: AppConfig, apiKey: String?): AiTranslationOutcome {
+                aiCalls++
+                aiGate.await()
+                return AiTranslationOutcome.Success("AI:$text", null)
+            }
+
+            override suspend fun testConnection(config: AppConfig, apiKey: String?): AiTranslationOutcome {
+                return AiTranslationOutcome.Success("OK", null)
+            }
+        }
+        val fakeSink = FakeOverlaySink()
+        val session = createSession(
+            scope = this,
+            config = AppConfig(allowedPackages = setOf("com.twitter.android", "com.xingin.xhs")),
+            aiTranslator = ai,
+            overlaySink = fakeSink
+        )
+        session.setLiveActive(true)
+
+        // Render initial card in X and start an in-flight one-shot AI batch
+        session.onAccessibilityScrollOrChange(
+            isScroll = false,
+            packageName = "com.twitter.android",
+            nodesProvider = { listOf(chineseNode("Twitter 帖子")) },
+            insets = defaultInsets()
+        )
+        advanceTimeBy(350)
+        assertEquals(1, fakeSink.renderCount)
+        assertEquals("Twitter 帖子", fakeSink.lastRendered.single().block.text)
+
+        session.onRequestOneShotScreenAi()
+        advanceTimeBy(10)
+        assertEquals(1, aiCalls)
+
+        // Switch directly to Xiaohongshu with isScroll = false
+        val hidesBeforeSwitch = fakeSink.hideCount
+        val rendersBeforeSwitch = fakeSink.renderCount
+        session.onAccessibilityScrollOrChange(
+            isScroll = false,
+            packageName = "com.xingin.xhs",
+            nodesProvider = { listOf(chineseNode("小红书帖子", top = 350, bottom = 500)) },
+            insets = defaultInsets()
+        )
+
+        // Cards hide immediately and currentBlocks are cleared before Xiaohongshu settles
+        assertTrue(fakeSink.hideCount > hidesBeforeSwitch)
+        assertFalse(fakeSink.cardsVisible)
+
+        val toastsBeforeOneShot = fakeSink.hintToastCount
+        session.onRequestOneShotScreenAi()
+        assertTrue(fakeSink.hintToastCount > toastsBeforeOneShot)
+
+        // Unblock stale X AI job before Xiaohongshu settles -> must NOT paint stale AI cards
+        aiGate.complete(Unit)
+        advanceTimeBy(150)
+        assertEquals(rendersBeforeSwitch, fakeSink.renderCount)
+        assertFalse(fakeSink.cardsVisible)
+
+        // Allow Xiaohongshu debounce to settle -> only new app's card renders
+        advanceTimeBy(200)
+        assertEquals(rendersBeforeSwitch + 1, fakeSink.renderCount)
+        assertTrue(fakeSink.cardsVisible)
+        assertEquals("小红书帖子", fakeSink.lastRendered.single().block.text)
+    }
+
+    @Test
+    fun `cross-thread setLiveActive false atomically hides cards and dismisses popup without stale render overtaking`() {
+        val executor = Executors.newFixedThreadPool(3)
+        val dispatcher = executor.asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            repeat(25) { iteration ->
+                val fakeSink = FakeOverlaySink()
+                val gate = CountDownLatch(1)
+                val offline = object : OfflineTranslator {
+                    override suspend fun identifyLanguage(text: String): String = "zh"
+                    override suspend fun translate(text: String, sourceLang: String, targetLang: String): String {
+                        gate.countDown()
+                        return "$targetLang:$text"
+                    }
+                    override suspend fun isModelDownloaded(langCode: String): Boolean = true
+                    override suspend fun downloadModel(langCode: String) = Unit
+                    override suspend fun deleteModel(langCode: String) = Unit
+                }
+                val ai = object : AiTranslator {
+                    override suspend fun translateSingle(text: String, config: AppConfig, apiKey: String?): AiTranslationOutcome {
+                        return AiTranslationOutcome.Success("AI:$text", null)
+                    }
+                    override suspend fun testConnection(config: AppConfig, apiKey: String?): AiTranslationOutcome {
+                        return AiTranslationOutcome.Success("OK", null)
+                    }
+                }
+                val debouncer = ScrollDebounceController(scope) { 0L }
+                val coordinator = TranslationCoordinator(offline, ai, TranslationCache(16))
+                val session = LiveTranslationSession(
+                    scope = scope,
+                    configFlow = MutableStateFlow(AppConfig(scrollDebounceMs = 0L)),
+                    getApiKey = { "key" },
+                    postTextFilter = PostTextFilter(),
+                    scrollDebouncer = debouncer,
+                    ocrDeduplicator = OcrRegionDeduplicator(),
+                    coordinator = coordinator,
+                    overlaySink = fakeSink
+                )
+                session.setLiveActive(true)
+
+                val sampleBlock = TranslatedBlock(
+                    ScreenTextBlock("blk-$iteration", "今天天气真好", RectBounds(50, 300, 900, 450), TextSource.ACCESSIBILITY_POST, "com.twitter.android"),
+                    "zh",
+                    "Hôm nay thời tiết đẹp",
+                    null,
+                    TranslationEngine.ML_KIT_OFFLINE
+                )
+
+                session.onAccessibilityScrollOrChange(false, "com.twitter.android", { listOf(chineseNode()) }, defaultInsets())
+                assertTrue(gate.await(2, TimeUnit.SECONDS))
+                session.onRequestAiRetranslate(sampleBlock)
+
+                val deactivateFuture = executor.submit {
+                    session.setLiveActive(false)
+                }
+                val toggleFuture = executor.submit {
+                    session.onToggleOriginal(sampleBlock.block.id)
+                }
+                deactivateFuture.get(2, TimeUnit.SECONDS)
+                toggleFuture.get(2, TimeUnit.SECONDS)
+
+                // Wait briefly for any active scope tasks to finish/cancel
+                runBlocking {
+                    kotlinx.coroutines.delay(25)
+                }
+
+                // If setLiveActive(false) ran after toggle/render/popup, sink must remain hidden & dismissed;
+                // even if toggle ran while active=false, currentBlocks was cleared so toggle was a no-op!
+                assertFalse("cardsVisible leaked true on iteration $iteration", fakeSink.cardsVisible)
+                assertFalse("popupVisible leaked true on iteration $iteration", fakeSink.popupVisible)
+            }
+        } finally {
+            scope.cancel()
+            executor.shutdownNow()
+            executor.awaitTermination(2, TimeUnit.SECONDS)
+        }
+    }
+
     private fun createSession(
         scope: TestScope,
         config: AppConfig = AppConfig(),
@@ -631,40 +785,51 @@ class LiveTranslationSessionTest {
     }
 
     private class FakeOverlaySink : OverlaySink {
-        var hideCount = 0
-        var renderCount = 0
-        var lastRendered: List<TranslatedBlock> = emptyList()
-        var lastAppearance: OverlayAppearance? = null
-        var lastPopupBlock: TranslatedBlock? = null
-        var lastPopupLoading: Boolean? = null
-        var lastPopupError: String? = null
-        var dismissPopupCount = 0
-        var lastHintToast: String? = null
-        var hintToastCount = 0
+        @Volatile var hideCount = 0
+        @Volatile var renderCount = 0
+        @Volatile var cardsVisible = false
+        @Volatile var popupVisible = false
+        @Volatile var lastRendered: List<TranslatedBlock> = emptyList()
+        @Volatile var lastAppearance: OverlayAppearance? = null
+        @Volatile var lastPopupBlock: TranslatedBlock? = null
+        @Volatile var lastPopupLoading: Boolean? = null
+        @Volatile var lastPopupError: String? = null
+        @Volatile var dismissPopupCount = 0
+        @Volatile var lastHintToast: String? = null
+        @Volatile var hintToastCount = 0
 
+        @Synchronized
         override fun renderCards(blocks: List<TranslatedBlock>, appearance: OverlayAppearance) {
             renderCount++
+            cardsVisible = blocks.isNotEmpty()
             lastRendered = blocks
             lastAppearance = appearance
         }
 
+        @Synchronized
         override fun hideCards() {
             hideCount++
+            cardsVisible = false
         }
 
+        @Synchronized
         override fun showDetailPopup(block: TranslatedBlock, isLoadingAi: Boolean, errorMessage: String?) {
+            popupVisible = true
             lastPopupBlock = block
             lastPopupLoading = isLoadingAi
             lastPopupError = errorMessage
         }
 
+        @Synchronized
         override fun dismissDetailPopup() {
             dismissPopupCount++
+            popupVisible = false
             lastPopupBlock = null
             lastPopupLoading = null
             lastPopupError = null
         }
 
+        @Synchronized
         override fun showHintToast(messageVi: String) {
             hintToastCount++
             lastHintToast = messageVi
