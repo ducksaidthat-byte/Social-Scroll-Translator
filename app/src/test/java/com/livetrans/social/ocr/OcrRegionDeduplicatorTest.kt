@@ -1,0 +1,48 @@
+package com.livetrans.social.ocr
+
+import com.livetrans.social.model.RectBounds
+import com.livetrans.social.model.ScreenTextBlock
+import com.livetrans.social.model.TextSource
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class OcrRegionDeduplicatorTest {
+
+    @Test
+    fun `drops OCR blocks overlapping existing Accessibility post blocks and keeps meme text`() {
+        val postBlock = ScreenTextBlock("p1", "帖子正文", RectBounds(50, 200, 950, 400), TextSource.ACCESSIBILITY_POST, "com.twitter.android")
+        val dupOcr = ScreenTextBlock("o1", "帖子正文", RectBounds(55, 205, 940, 395), TextSource.IMAGE_OCR, "com.twitter.android")
+        val memeOcr = ScreenTextBlock("o2", "搞笑配文", RectBounds(100, 500, 800, 620), TextSource.IMAGE_OCR, "com.twitter.android")
+
+        val kept = OcrRegionDeduplicator().filterNonOverlapping(listOf(dupOcr, memeOcr), listOf(postBlock))
+        assertEquals(listOf(memeOcr), kept)
+    }
+
+    @Test
+    fun `respects overlapThreshold boundary`() {
+        // Post is [0, 0, 100, 100] (area = 10_000)
+        val postBlock = ScreenTextBlock("p1", "Post", RectBounds(0, 0, 100, 100), TextSource.ACCESSIBILITY_POST, "com.twitter.android")
+        // Exact 50% overlap against smaller rect [50, 0, 150, 100] -> intersection [50, 0, 100, 100] = 5_000 / 10_000 = 0.5f
+        val halfOverlap = ScreenTextBlock("o1", "Half", RectBounds(50, 0, 150, 100), TextSource.IMAGE_OCR, "com.twitter.android")
+        // 40% overlap against [60, 0, 160, 100] -> intersection [60, 0, 100, 100] = 4_000 / 10_000 = 0.4f
+        val lowOverlap = ScreenTextBlock("o2", "Low", RectBounds(60, 0, 160, 100), TextSource.IMAGE_OCR, "com.twitter.android")
+
+        val kept = OcrRegionDeduplicator(overlapThreshold = 0.5f)
+            .filterNonOverlapping(listOf(halfOverlap, lowOverlap), listOf(postBlock))
+
+        assertEquals(listOf(lowOverlap), kept)
+    }
+
+    @Test
+    fun `keeps valid OCR blocks when accessibility list is empty and drops invalid or blank OCR blocks`() {
+        val validOcr = ScreenTextBlock("o1", "Meme", RectBounds(10, 10, 200, 80), TextSource.IMAGE_OCR, "com.twitter.android")
+        val blankOcr = ScreenTextBlock("o2", "   ", RectBounds(10, 100, 200, 160), TextSource.IMAGE_OCR, "com.twitter.android")
+        val invalidBoundsOcr = ScreenTextBlock("o3", "Invalid", RectBounds(100, 100, 100, 150), TextSource.IMAGE_OCR, "com.twitter.android")
+
+        val kept = OcrRegionDeduplicator().filterNonOverlapping(
+            listOf(validOcr, blankOcr, invalidBoundsOcr),
+            emptyList()
+        )
+        assertEquals(listOf(validOcr), kept)
+    }
+}
