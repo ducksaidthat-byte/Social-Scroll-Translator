@@ -86,7 +86,9 @@ class MainActivity : ComponentActivity() {
         returnToCallerAfterConsent = savedInstanceState?.getBoolean(KEY_RETURN_AFTER_CONSENT, false) ?: false
 
         settingsViewModel.refreshPermissions(app.checkPermissionStatus())
-        handleIncomingIntent(intent)
+        if (shouldHandleInitialIntent(savedInstanceState != null, intent?.flags ?: 0)) {
+            handleIncomingIntent(intent)
+        }
 
         lifecycleScope.launch {
             AccessibilityEventBus.isServiceConnected.collect {
@@ -219,16 +221,22 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
+        var mutated = false
         if (intent.getBooleanExtra(EXTRA_REQUIRE_SETUP, false)) {
             intent.removeExtra(EXTRA_REQUIRE_SETUP)
+            mutated = true
             openSetupRequested.value = true
         }
         val requestOcr = intent.getBooleanExtra(EXTRA_REQUEST_OCR_CONSENT, false)
-        if (!requestOcr) return
+        if (!requestOcr) {
+            if (mutated) setIntent(intent)
+            return
+        }
 
         val returnAfter = intent.getBooleanExtra(EXTRA_RETURN_AFTER_CONSENT, false)
         intent.removeExtra(EXTRA_REQUEST_OCR_CONSENT)
         intent.removeExtra(EXTRA_RETURN_AFTER_CONSENT)
+        setIntent(intent)
 
         returnToCallerAfterConsent = returnAfter
         launchMediaProjectionConsent()
@@ -282,6 +290,14 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_RETURN_AFTER_CONSENT = "com.livetrans.social.extra.RETURN_AFTER_CONSENT"
         const val EXTRA_REQUIRE_SETUP = "com.livetrans.social.extra.REQUIRE_SETUP"
         private const val KEY_RETURN_AFTER_CONSENT = "key_return_after_consent"
+
+        fun shouldHandleInitialIntent(
+            savedInstanceStatePresent: Boolean,
+            intentFlags: Int
+        ): Boolean {
+            return !savedInstanceStatePresent &&
+                (intentFlags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0
+        }
 
         fun createOcrConsentIntent(
             context: Context,

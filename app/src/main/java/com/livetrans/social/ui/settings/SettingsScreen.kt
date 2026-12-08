@@ -52,6 +52,8 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -105,6 +107,19 @@ fun SettingsScreen(
     var customPackageError by remember { mutableStateOf<String?>(null) }
     var appliedInitialConfig by rememberSaveable { mutableStateOf(false) }
 
+    var isDraggingAlpha by remember { mutableStateOf(false) }
+    var alphaDraft by remember {
+        mutableFloatStateOf(uiState.config.overlayAppearance.backgroundAlpha.coerceIn(0.4f, 1.0f))
+    }
+    var isDraggingFontScale by remember { mutableStateOf(false) }
+    var fontScaleDraft by remember {
+        mutableFloatStateOf(uiState.config.overlayAppearance.fontScale.coerceIn(0.8f, 1.4f))
+    }
+    var isDraggingDebounce by remember { mutableStateOf(false) }
+    var debounceDraftMs by remember {
+        mutableLongStateOf(uiState.config.scrollDebounceMs.coerceIn(150L, 600L))
+    }
+
     LaunchedEffect(uiState.hasLoadedInitialConfig) {
         if (uiState.hasLoadedInitialConfig && !appliedInitialConfig) {
             appliedInitialConfig = true
@@ -113,6 +128,22 @@ fun SettingsScreen(
             aiModel = uiState.config.aiModel
             translationStyle = uiState.config.translationStyle
             apiKeyText = uiState.apiKeyInput
+        }
+    }
+
+    LaunchedEffect(uiState.config.overlayAppearance.backgroundAlpha) {
+        if (!isDraggingAlpha) {
+            alphaDraft = uiState.config.overlayAppearance.backgroundAlpha.coerceIn(0.4f, 1.0f)
+        }
+    }
+    LaunchedEffect(uiState.config.overlayAppearance.fontScale) {
+        if (!isDraggingFontScale) {
+            fontScaleDraft = uiState.config.overlayAppearance.fontScale.coerceIn(0.8f, 1.4f)
+        }
+    }
+    LaunchedEffect(uiState.config.scrollDebounceMs) {
+        if (!isDraggingDebounce) {
+            debounceDraftMs = uiState.config.scrollDebounceMs.coerceIn(150L, 600L)
         }
     }
 
@@ -612,14 +643,21 @@ fun SettingsScreen(
                         )
                     }
                     Text(
-                        text = "${(appearance.backgroundAlpha * 100).roundToInt()}%",
+                        text = "${(alphaDraft * 100).roundToInt()}%",
                         style = MaterialTheme.typography.labelLarge
                     )
                 }
                 Slider(
-                    value = appearance.backgroundAlpha.coerceIn(0.4f, 1.0f),
+                    value = alphaDraft,
                     onValueChange = { alpha ->
-                        onUpdateOverlayAppearance(appearance.copy(backgroundAlpha = alpha))
+                        isDraggingAlpha = true
+                        alphaDraft = alpha.coerceIn(0.4f, 1.0f)
+                    },
+                    onValueChangeFinished = {
+                        isDraggingAlpha = false
+                        onUpdateOverlayAppearance(
+                            uiState.config.overlayAppearance.copy(backgroundAlpha = alphaDraft)
+                        )
                     },
                     valueRange = 0.4f..1.0f
                 )
@@ -635,14 +673,21 @@ fun SettingsScreen(
                         fontWeight = FontWeight.Medium
                     )
                     Text(
-                        text = String.format(Locale.US, "%.2fx", appearance.fontScale),
+                        text = String.format(Locale.US, "%.2fx", fontScaleDraft),
                         style = MaterialTheme.typography.labelLarge
                     )
                 }
                 Slider(
-                    value = appearance.fontScale.coerceIn(0.8f, 1.4f),
+                    value = fontScaleDraft,
                     onValueChange = { scale ->
-                        onUpdateOverlayAppearance(appearance.copy(fontScale = scale))
+                        isDraggingFontScale = true
+                        fontScaleDraft = scale.coerceIn(0.8f, 1.4f)
+                    },
+                    onValueChangeFinished = {
+                        isDraggingFontScale = false
+                        onUpdateOverlayAppearance(
+                            uiState.config.overlayAppearance.copy(fontScale = fontScaleDraft)
+                        )
                     },
                     valueRange = 0.8f..1.4f
                 )
@@ -685,15 +730,19 @@ fun SettingsScreen(
                         fontWeight = FontWeight.Medium
                     )
                     Text(
-                        text = "${uiState.config.scrollDebounceMs} ms",
+                        text = "$debounceDraftMs ms",
                         style = MaterialTheme.typography.labelLarge
                     )
                 }
                 Slider(
-                    value = uiState.config.scrollDebounceMs.toFloat().coerceIn(150f, 600f),
+                    value = debounceDraftMs.toFloat(),
                     onValueChange = { value ->
-                        val stepped = ((value / 50f).roundToInt() * 50L).coerceIn(150L, 600L)
-                        onUpdateScrollDebounceMs(stepped)
+                        isDraggingDebounce = true
+                        debounceDraftMs = ((value / 50f).roundToInt() * 50L).coerceIn(150L, 600L)
+                    },
+                    onValueChangeFinished = {
+                        isDraggingDebounce = false
+                        onUpdateScrollDebounceMs(debounceDraftMs)
                     },
                     valueRange = 150f..600f
                 )
