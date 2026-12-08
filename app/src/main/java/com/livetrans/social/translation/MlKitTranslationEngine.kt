@@ -81,7 +81,10 @@ class MlKitTranslationEngine internal constructor(
 
     override suspend fun isModelDownloaded(langCode: String): Boolean {
         val translateLang = resolveSupportedModelLanguage(langCode) ?: return false
-        return backend.isModelDownloaded(translateLang)
+        if (!backend.isModelDownloaded(translateLang)) return false
+        val targetTag = resolveSupportedTargetLanguage(DEFAULT_TARGET_LANGUAGE) ?: return false
+        if (translateLang == targetTag) return true
+        return backend.isModelDownloaded(targetTag)
     }
 
     override suspend fun downloadModel(langCode: String) {

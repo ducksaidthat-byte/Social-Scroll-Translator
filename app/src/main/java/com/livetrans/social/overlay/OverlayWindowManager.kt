@@ -1,5 +1,7 @@
 package com.livetrans.social.overlay
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Canvas
@@ -37,6 +39,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -54,6 +58,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.Button
 import androidx.compose.material3.CardDefaults
@@ -356,7 +361,8 @@ class OverlayWindowManager(
     context: Context,
     private val onChipAiClick: (TranslatedBlock) -> Unit,
     private val onChipToggleOriginal: (String) -> Unit,
-    private val onChipExpandClick: (TranslatedBlock) -> Unit
+    private val onChipExpandClick: (TranslatedBlock) -> Unit,
+    private val onPopupDismissed: () -> Unit = {}
 ) : OverlaySink {
 
     private val overlayContext: Context = OverlayWindowSupport.createOverlayWindowContext(context)
@@ -720,7 +726,7 @@ class OverlayWindowManager(
 
         val owner = OverlayLifecycleOwner()
         val host = PopupHostLayout(overlayContext) {
-            dismissDetailPopup()
+            dismissDetailPopupFromUser()
         }.apply {
             isFocusable = true
             isFocusableInTouchMode = true
@@ -734,7 +740,8 @@ class OverlayWindowManager(
                 FloatingDetailPopupContent(
                     state = uiState,
                     isDarkTheme = metrics.isDarkTheme,
-                    onDismiss = { dismissDetailPopup() },
+                    onDismiss = { dismissDetailPopupFromUser() },
+                    onCopyTranslatedText = { copyTranslatedText(it) },
                     onAiRetranslate = { onChipAiClick(it) }
                 )
             }
@@ -763,6 +770,41 @@ class OverlayWindowManager(
             popupLifecycleOwner = owner
         } else {
             owner.destroy()
+        }
+    }
+
+    private fun dismissDetailPopupFromUser() {
+        val hadPopup = synchronized(stateLock) {
+            val wasOpen = latestPopupState != null
+            latestPopupState = null
+            wasOpen
+        }
+        runOnMain { applyLatestPopupState() }
+        if (hadPopup) {
+            onPopupDismissed()
+        }
+    }
+
+    @VisibleForTesting
+    internal fun triggerPopupBackDismissForTest() {
+        dismissDetailPopupFromUser()
+    }
+
+    @VisibleForTesting
+    internal fun copyTranslatedText(text: String) {
+        val clipboard = overlayContext.getSystemService(ClipboardManager::class.java)
+        if (clipboard == null) {
+            showHintToast("Không thể truy cập khay nhớ tạm.")
+            return
+        }
+        val copied = runCatching {
+            clipboard.setPrimaryClip(ClipData.newPlainText("Bản dịch", text))
+            true
+        }.getOrDefault(false)
+        if (copied) {
+            showHintToast("Đã sao chép bản dịch.")
+        } else {
+            showHintToast("Không thể sao chép bản dịch.")
         }
     }
 
@@ -981,11 +1023,13 @@ class OverlayWindowManager(
         }
     }
 
+    @OptIn(ExperimentalLayoutApi::class)
     @Composable
     private fun FloatingDetailPopupContent(
         state: DetailPopupUiState,
         isDarkTheme: Boolean,
         onDismiss: () -> Unit,
+        onCopyTranslatedText: (String) -> Unit,
         onAiRetranslate: (TranslatedBlock) -> Unit
     ) {
         var showOriginalText by remember(state.block.block.id) { mutableStateOf(false) }
@@ -1072,9 +1116,10 @@ class OverlayWindowManager(
                             }
                         }
 
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             FilledTonalButton(
                                 onClick = { showOriginalText = !showOriginalText }
@@ -1086,6 +1131,17 @@ class OverlayWindowManager(
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(if (showOriginalText) "Ẩn bản gốc" else "Hiện bản gốc")
+                            }
+                            FilledTonalButton(
+                                onClick = { onCopyTranslatedText(state.block.translatedText) }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentCopy,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Sao chép")
                             }
                         }
 

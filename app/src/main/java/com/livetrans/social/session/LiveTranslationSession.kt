@@ -16,6 +16,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -124,16 +125,19 @@ class LiveTranslationSession(
 
             if (packageName !in latestConfig.allowedPackages) {
                 sessionEpoch++
+                aiRetranslateEpoch++
                 oneShotEpoch++
                 pendingCapture = null
                 currentBlocks = emptyList()
                 currentAppPackage = null
                 hintShownInCurrentAppSession = false
-                jobsToCancel = listOf(activeCaptureJob, oneShotAiJob)
+                jobsToCancel = listOf(activeCaptureJob, aiRetranslateJob, oneShotAiJob)
                 activeCaptureJob = null
+                aiRetranslateJob = null
                 oneShotAiJob = null
                 scrollDebouncer.cancelPending()
                 overlaySink.hideCards()
+                overlaySink.dismissDetailPopup()
             } else {
                 val switchedApp = currentAppPackage != null && currentAppPackage != packageName
                 if (currentAppPackage != packageName) {
@@ -147,17 +151,51 @@ class LiveTranslationSession(
                     insets = insets
                 )
                 if (isScroll || switchedApp) {
+                    aiRetranslateEpoch++
                     oneShotEpoch++
                     currentBlocks = emptyList()
-                    jobsToCancel = listOf(activeCaptureJob, oneShotAiJob)
+                    jobsToCancel = listOf(activeCaptureJob, aiRetranslateJob, oneShotAiJob)
+                    aiRetranslateJob = null
                     oneShotAiJob = null
                     overlaySink.hideCards()
+                    overlaySink.dismissDetailPopup()
                 } else {
                     jobsToCancel = listOf(activeCaptureJob)
                 }
                 activeCaptureJob = null
                 scrollDebouncer.onScrollOrContentChange(isScrollEvent = isScroll)
             }
+        }
+        jobsToCancel.forEach { it?.cancel() }
+    }
+
+    fun onDetailPopupDismissed() {
+        val jobToCancel: Job?
+        synchronized(stateLock) {
+            aiRetranslateEpoch++
+            jobToCancel = aiRetranslateJob
+            aiRetranslateJob = null
+        }
+        jobToCancel?.cancel()
+    }
+
+    fun onSettingsActivityForegrounded() {
+        val jobsToCancel: List<Job?>
+        synchronized(stateLock) {
+            sessionEpoch++
+            aiRetranslateEpoch++
+            oneShotEpoch++
+            pendingCapture = null
+            currentBlocks = emptyList()
+            currentAppPackage = null
+            hintShownInCurrentAppSession = false
+            jobsToCancel = listOf(activeCaptureJob, aiRetranslateJob, oneShotAiJob)
+            activeCaptureJob = null
+            aiRetranslateJob = null
+            oneShotAiJob = null
+            scrollDebouncer.cancelPending()
+            overlaySink.hideCards()
+            overlaySink.dismissDetailPopup()
         }
         jobsToCancel.forEach { it?.cancel() }
     }
@@ -186,11 +224,17 @@ class LiveTranslationSession(
 
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val config = synchronized(stateLock) { latestConfig }
-            val (updated, errorMsg) = coordinator.retranslateSingleWithAi(
-                existing = block,
-                config = config,
-                apiKey = getApiKey()
-            )
+            val (updated, errorMsg) = try {
+                coordinator.retranslateSingleWithAi(
+                    existing = block,
+                    config = config,
+                    apiKey = getApiKey()
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                block to AI_UNEXPECTED_ERROR_VI
+            }
             ensureActive()
 
             synchronized(stateLock) {
@@ -236,20 +280,27 @@ class LiveTranslationSession(
 
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val config = synchronized(stateLock) { latestConfig }
-            val (updatedBlocks, errorMsg) = coordinator.translateScreenBatchWithAi(
-                existing = snapshotBlocks,
-                config = config,
-                apiKey = getApiKey()
-            )
+            val (updatedBlocks, errorMsg) = try {
+                coordinator.translateScreenBatchWithAi(
+                    existing = snapshotBlocks,
+                    config = config,
+                    apiKey = getApiKey()
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                emptyList<TranslatedBlock>() to AI_UNEXPECTED_ERROR_VI
+            }
             ensureActive()
 
             synchronized(stateLock) {
-                if (oneShotEpoch == requestEpoch && updatedBlocks.isNotEmpty()) {
+                if (oneShotEpoch != requestEpoch) return@synchronized
+                if (updatedBlocks.isNotEmpty()) {
                     currentBlocks = updatedBlocks
                     overlaySink.renderCards(updatedBlocks, latestConfig.overlayAppearance)
-                    if (!errorMsg.isNullOrBlank()) {
-                        overlaySink.showHintToast(errorMsg)
-                    }
+                }
+                if (!errorMsg.isNullOrBlank()) {
+                    overlaySink.showHintToast(errorMsg)
                 }
             }
         }
@@ -281,12 +332,15 @@ class LiveTranslationSession(
         synchronized(stateLock) {
             if (!_isLiveActive.value) return
             sessionEpoch++
+            aiRetranslateEpoch++
             oneShotEpoch++
             currentBlocks = emptyList()
-            jobsToCancel = listOf(activeCaptureJob, oneShotAiJob)
+            jobsToCancel = listOf(activeCaptureJob, aiRetranslateJob, oneShotAiJob)
             activeCaptureJob = null
+            aiRetranslateJob = null
             oneShotAiJob = null
             overlaySink.hideCards()
+            overlaySink.dismissDetailPopup()
         }
         jobsToCancel.forEach { it?.cancel() }
     }
@@ -364,6 +418,19 @@ class LiveTranslationSession(
         }
 
         val ocrBlocks = if (config.imageOcrEnabled) {
+            val shouldCapture = synchronized(stateLock) {
+                if (isCaptureStillValidLocked(generationId, expectedEpoch, snapshot.packageName)) {
+                    overlaySink.hideCards()
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!shouldCapture) return
+            delay(OCR_HIDE_SETTLE_DELAY_MS)
+            currentCoroutineContext().ensureActive()
+            if (!isCaptureStillValid(generationId, expectedEpoch, snapshot.packageName)) return
+
             val captured = try {
                 captureOcrBlocks(snapshot.packageName)
             } catch (ce: CancellationException) {
@@ -373,7 +440,7 @@ class LiveTranslationSession(
             }
             currentCoroutineContext().ensureActive()
             if (!isCaptureStillValid(generationId, expectedEpoch, snapshot.packageName)) return
-            ocrDeduplicator.filterNonOverlapping(captured, postBlocks)
+            ocrDeduplicator.filterNonOverlapping(captured, postBlocks, snapshot.insets)
         } else {
             emptyList()
         }
@@ -427,12 +494,17 @@ class LiveTranslationSession(
         expectedEpoch: Long,
         packageName: String
     ) {
+        var staleOneShotJob: Job? = null
         synchronized(stateLock) {
             if (isCaptureStillValidLocked(generationId, expectedEpoch, packageName)) {
+                oneShotEpoch++
+                staleOneShotJob = oneShotAiJob
+                oneShotAiJob = null
                 currentBlocks = emptyList()
                 overlaySink.hideCards()
             }
         }
+        staleOneShotJob?.cancel()
     }
 
     private fun isCaptureStillValid(
@@ -457,9 +529,12 @@ class LiveTranslationSession(
     }
 
     private companion object {
+        const val OCR_HIDE_SETTLE_DELAY_MS = 32L
         const val ZERO_NODE_OCR_HINT_VI =
             "Không đọc được chữ bài đăng. Hãy bật OCR ảnh trong Bong bóng để dịch chữ trong ảnh."
         const val NO_BLOCKS_FOR_AI_HINT_VI =
             "Không có đoạn chữ nào trên màn hình để dịch AI."
+        const val AI_UNEXPECTED_ERROR_VI =
+            "Không thể dịch bằng AI lúc này. Vui lòng kiểm tra API key và thử lại."
     }
 }

@@ -53,7 +53,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 ### Case 4: Bài đăng `zh → vi` dài nằm gọn trong khung bài viết kèm `...` và mở popup đầy đủ khi chạm chip góc (`2A`)
 - **Thao tác:**
-  1. Tìm một bài viết tiếng Trung dài nhiều dòng (có thể tăng tỷ lệ cỡ chữ trong mục **Giao diện thẻ dịch** để dễ kiểm tra tràn dòng).
+  1. Tìm một bài viết tiếng Trung dài nhiều dòng (có thể tăng **Tỉ lệ cỡ chữ** trong mục **Hiển thị thẻ dịch (Overlay)** để dễ kiểm tra tràn dòng).
   2. Chạm nút **`⋯`** trên chip góc của thẻ dịch đó.
   3. Thử nút **Hiện bản gốc** / **Ẩn bản gốc** trong popup, và thử chạm nút **`Gốc`** trên chip góc.
 - **Kết quả mong đợi:**
@@ -63,7 +63,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ### Case 5: Chạm chip `AI` trả về tiếng Việt tự nhiên + ghi chú tiếng lóng (và báo lỗi tiếng Việt rõ ràng khi thiếu/sai key)
 - **Thao tác:**
   1. **Khi chưa nhập API Key hoặc cố tình nhập key sai:** Chạm chip **`AI`** trên một bài viết (hoặc bấm **Dịch bằng AI** trong popup).
-  2. **Khi đã lưu API Key hợp lệ** (Gemini hoặc OpenAI-compatible trong mục **Cấu hình AI**): Bấm **Kiểm tra kết nối**, quay lại X và chạm chip **`AI`** trên một bài viết có từ lóng/thành ngữ mạng Trung Quốc.
+  2. **Khi đã lưu API Key hợp lệ** (Gemini hoặc OpenAI-compatible trong mục **Cấu hình AI API (Dịch tự nhiên theo yêu cầu)**): Bấm **Test kết nối**, quay lại X và chạm chip **`AI`** trên một bài viết có từ lóng/thành ngữ mạng Trung Quốc.
 - **Kết quả mong đợi:**
   - Thiếu/sai key: Hiển thị thông báo lỗi tiếng Việt rõ ràng (hướng dẫn kiểm tra API Key), không văng app và vẫn giữ nguyên bản dịch offline.
   - Key hợp lệ: Trả về bản dịch tiếng Việt tự nhiên theo văn phong đã chọn, kèm phần **Giải thích tiếng lóng & ngữ cảnh** trong popup chi tiết.

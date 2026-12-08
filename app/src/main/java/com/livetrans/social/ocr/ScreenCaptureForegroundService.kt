@@ -22,7 +22,9 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.util.DisplayMetrics
+import android.view.Display
 import android.view.WindowManager
+import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -41,6 +43,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -177,6 +181,126 @@ object ScreenCaptureBridge {
 }
 
 /**
+ * Serializes frame-capture requests with a [Mutex] and guards all reader access vs close
+ * under a dedicated lock so image acquisition can never race with reader disposal.
+ */
+internal class SerializedImageReaderGate<R : Any, B : Any> {
+
+    private class Slot<R>(val reader: R) {
+        var isClosed: Boolean = false
+    }
+
+    private val captureMutex = Mutex()
+    private val readerLock = Any()
+    private var activeSlot: Slot<R>? = null
+    private var pendingWaitAbort: (() -> Unit)? = null
+
+    fun attach(reader: R) {
+        synchronized(readerLock) {
+            activeSlot = Slot(reader)
+        }
+    }
+
+    fun closeActive(closeReader: (R) -> Unit) {
+        val abortCallback: (() -> Unit)?
+        synchronized(readerLock) {
+            val slot = activeSlot
+            activeSlot = null
+            abortCallback = pendingWaitAbort
+            pendingWaitAbort = null
+            if (slot != null && !slot.isClosed) {
+                slot.isClosed = true
+                runCatching { closeReader(slot.reader) }
+            }
+        }
+        abortCallback?.invoke()
+    }
+
+    suspend fun captureFrame(
+        timeoutMs: Long,
+        acquireBitmap: (R) -> B?,
+        setListener: (R, ((R) -> Unit)?) -> Unit,
+        recycleBitmap: (B) -> Unit
+    ): B? {
+        return captureMutex.withLock {
+            val slot = synchronized(readerLock) {
+                val current = activeSlot ?: return@withLock null
+                if (current.isClosed) return@withLock null
+                acquireBitmap(current.reader)?.let { return@withLock it }
+                current
+            }
+
+            withTimeoutOrNull(timeoutMs) {
+                suspendCancellableCoroutine { cont ->
+                    val completed = AtomicBoolean(false)
+                    val abortCallback: () -> Unit = {
+                        if (completed.compareAndSet(false, true) && cont.isActive) {
+                            cont.resume(null)
+                        }
+                    }
+
+                    val listener: (R) -> Unit = listener@{ _ ->
+                        if (!completed.compareAndSet(false, true)) return@listener
+                        val bitmap = synchronized(readerLock) {
+                            if (pendingWaitAbort === abortCallback) {
+                                pendingWaitAbort = null
+                            }
+                            if (slot.isClosed) {
+                                null
+                            } else {
+                                runCatching { setListener(slot.reader, null) }
+                                acquireBitmap(slot.reader)
+                            }
+                        }
+                        if (cont.isActive) {
+                            cont.resume(bitmap)
+                        } else if (bitmap != null) {
+                            recycleBitmap(bitmap)
+                        }
+                    }
+
+                    cont.invokeOnCancellation {
+                        if (completed.compareAndSet(false, true)) {
+                            synchronized(readerLock) {
+                                if (pendingWaitAbort === abortCallback) {
+                                    pendingWaitAbort = null
+                                }
+                                if (!slot.isClosed) {
+                                    runCatching { setListener(slot.reader, null) }
+                                }
+                            }
+                        }
+                    }
+
+                    synchronized(readerLock) {
+                        if (slot.isClosed || activeSlot !== slot) {
+                            if (completed.compareAndSet(false, true) && cont.isActive) {
+                                cont.resume(null)
+                            }
+                            return@synchronized
+                        }
+                        pendingWaitAbort = abortCallback
+                        setListener(slot.reader, listener)
+                        val immediate = acquireBitmap(slot.reader)
+                        if (immediate != null && completed.compareAndSet(false, true)) {
+                            if (pendingWaitAbort === abortCallback) {
+                                pendingWaitAbort = null
+                            }
+                            runCatching { setListener(slot.reader, null) }
+                            if (cont.isActive) {
+                                cont.resume(immediate)
+                            } else {
+                                recycleBitmap(immediate)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
  * Foreground service strictly started when the user explicitly enables Image OCR.
  * Complies with Android 14+ MediaProjection requirements by registering [MediaProjection.Callback]
  * prior to creating the [VirtualDisplay], and captures single frames on demand via [ImageReader].
@@ -185,15 +309,16 @@ class ScreenCaptureForegroundService : Service() {
 
     private val captureLock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val readerGate = SerializedImageReaderGate<ImageReader, Bitmap>()
+
+    @Volatile
+    private var windowContext: Context? = null
 
     @Volatile
     private var mediaProjection: MediaProjection? = null
 
     @Volatile
     private var virtualDisplay: VirtualDisplay? = null
-
-    @Volatile
-    private var imageReader: ImageReader? = null
 
     @Volatile
     private var captureThread: HandlerThread? = null
@@ -229,27 +354,53 @@ class ScreenCaptureForegroundService : Service() {
             ScreenCaptureBridge.bridgeScope.launch {
                 ScreenCaptureBridge.controller.onPermissionDenied()
             }
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             stopSelf()
             return START_NOT_STICKY
         }
 
-        val projectionManager = getSystemService(MediaProjectionManager::class.java)
-        val projection = projectionManager?.getMediaProjection(resultCode, resultData)
+        startCaptureFromConsent(resultCode, resultData)
+        return START_NOT_STICKY
+    }
+
+    internal fun startCaptureFromConsent(
+        resultCode: Int,
+        resultData: Intent,
+        projectionProvider: (Int, Intent) -> MediaProjection? = { code, data ->
+            getSystemService(MediaProjectionManager::class.java)?.getMediaProjection(code, data)
+        },
+        pipelineStarter: (MediaProjection) -> Unit = { projection ->
+            setupCapturePipeline(projection)
+        }
+    ) {
+        val projection = try {
+            projectionProvider(resultCode, resultData)
+        } catch (_: Exception) {
+            handleCapturePipelineFailure()
+            return
+        }
+
         if (projection == null) {
             ScreenCaptureBridge.bridgeScope.launch {
                 ScreenCaptureBridge.controller.onPermissionDenied()
             }
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             stopSelf()
-            return START_NOT_STICKY
+            return
         }
 
-        setupCapturePipeline(projection)
-        return START_NOT_STICKY
+        try {
+            pipelineStarter(projection)
+        } catch (_: Exception) {
+            runCatching { projection.stop() }
+            handleCapturePipelineFailure()
+        }
     }
 
     override fun onDestroy() {
         val wasCapturing = ScreenCaptureBridge.isCapturing.value
         releaseHardwareOnly()
+        windowContext = null
         ScreenCaptureBridge.detachService(this)
         if (wasCapturing) {
             ScreenCaptureBridge.bridgeScope.launch {
@@ -260,111 +411,100 @@ class ScreenCaptureForegroundService : Service() {
     }
 
     suspend fun captureCurrentFrame(timeoutMs: Long = 500L): Bitmap? {
-        val reader: ImageReader
-        val handler: Handler
-        synchronized(captureLock) {
-            reader = imageReader ?: return null
-            handler = captureHandler ?: return null
-        }
-
-        acquireBitmapSafely(reader)?.let { return it }
-
-        return withTimeoutOrNull(timeoutMs) {
-            suspendCancellableCoroutine { cont ->
-                val completed = AtomicBoolean(false)
-                val listener = ImageReader.OnImageAvailableListener { availableReader ->
-                    if (!completed.compareAndSet(false, true)) return@OnImageAvailableListener
-                    availableReader.setOnImageAvailableListener(null, null)
-                    val bitmap = acquireBitmapSafely(availableReader)
-                    if (cont.isActive) {
-                        cont.resume(bitmap)
-                    } else {
-                        bitmap?.recycle()
-                    }
+        val handler = synchronized(captureLock) { captureHandler } ?: return null
+        return readerGate.captureFrame(
+            timeoutMs = timeoutMs,
+            acquireBitmap = { reader -> acquireBitmapSafely(reader) },
+            setListener = { reader, onAvailable ->
+                if (onAvailable == null) {
+                    reader.setOnImageAvailableListener(null, null)
+                } else {
+                    reader.setOnImageAvailableListener({ available -> onAvailable(available) }, handler)
                 }
-
-                cont.invokeOnCancellation {
-                    if (completed.compareAndSet(false, true)) {
-                        synchronized(captureLock) {
-                            runCatching { reader.setOnImageAvailableListener(null, null) }
-                        }
-                    }
-                }
-
-                synchronized(captureLock) {
-                    if (imageReader !== reader) {
-                        if (completed.compareAndSet(false, true) && cont.isActive) {
-                            cont.resume(null)
-                        }
-                        return@synchronized
-                    }
-                    reader.setOnImageAvailableListener(listener, handler)
-                    // Check once more in case a frame arrived before listener registration.
-                    val immediate = acquireBitmapSafely(reader)
-                    if (immediate != null && completed.compareAndSet(false, true)) {
-                        reader.setOnImageAvailableListener(null, null)
-                        if (cont.isActive) {
-                            cont.resume(immediate)
-                        } else {
-                            immediate.recycle()
-                        }
-                    }
-                }
-            }
-        }
+            },
+            recycleBitmap = { bitmap -> bitmap.recycle() }
+        )
     }
 
     internal fun releaseHardwareAndStop() {
         releaseHardwareOnly()
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf()
     }
 
     private fun setupCapturePipeline(projection: MediaProjection) {
         releaseHardwareOnly()
 
-        val (width, height, densityDpi) = readDisplayDimensions()
-        val thread = HandlerThread("ScreenCaptureReader").apply { start() }
-        val handler = Handler(thread.looper)
+        var thread: HandlerThread? = null
+        var reader: ImageReader? = null
+        var display: VirtualDisplay? = null
+        var callbackRegistered = false
+        try {
+            val (width, height, densityDpi) = readDisplayDimensions()
+            val createdThread = HandlerThread("ScreenCaptureReader").apply { start() }
+            thread = createdThread
+            val handler = Handler(createdThread.looper)
 
-        // Android 14+ requires registering MediaProjection.Callback BEFORE createVirtualDisplay.
-        projection.registerCallback(projectionCallback, mainHandler)
+            // Android 14+ requires registering MediaProjection.Callback BEFORE createVirtualDisplay.
+            projection.registerCallback(projectionCallback, mainHandler)
+            callbackRegistered = true
 
-        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, MAX_IMAGES)
-        val display = projection.createVirtualDisplay(
-            VIRTUAL_DISPLAY_NAME,
-            width,
-            height,
-            densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader.surface,
-            null,
-            handler
-        )
+            val createdReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, MAX_IMAGES)
+            reader = createdReader
 
-        synchronized(captureLock) {
-            mediaProjection = projection
-            imageReader = reader
-            virtualDisplay = display
-            captureThread = thread
-            captureHandler = handler
+            val createdDisplay = projection.createVirtualDisplay(
+                VIRTUAL_DISPLAY_NAME,
+                width,
+                height,
+                densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                createdReader.surface,
+                null,
+                handler
+            )
+            display = createdDisplay
+
+            synchronized(captureLock) {
+                mediaProjection = projection
+                virtualDisplay = createdDisplay
+                captureThread = createdThread
+                captureHandler = handler
+            }
+            readerGate.attach(createdReader)
+
+            ScreenCaptureBridge.controller.onPermissionGranted()
+        } catch (_: Exception) {
+            runCatching { display?.release() }
+            runCatching {
+                reader?.setOnImageAvailableListener(null, null)
+                reader?.close()
+            }
+            if (callbackRegistered) {
+                runCatching { projection.unregisterCallback(projectionCallback) }
+            }
+            runCatching { projection.stop() }
+            runCatching { thread?.quitSafely() }
+            handleCapturePipelineFailure()
         }
+    }
 
-        ScreenCaptureBridge.controller.onPermissionGranted()
+    private fun handleCapturePipelineFailure() {
+        releaseHardwareOnly()
+        ScreenCaptureBridge.bridgeScope.launch {
+            ScreenCaptureBridge.controller.onProjectionRevoked()
+        }
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf()
     }
 
     private fun releaseHardwareOnly() {
         val displayToRelease: VirtualDisplay?
-        val readerToClose: ImageReader?
         val projectionToStop: MediaProjection?
         val threadToQuit: HandlerThread?
 
         synchronized(captureLock) {
             displayToRelease = virtualDisplay
             virtualDisplay = null
-
-            readerToClose = imageReader
-            imageReader = null
 
             projectionToStop = mediaProjection
             mediaProjection = null
@@ -375,9 +515,9 @@ class ScreenCaptureForegroundService : Service() {
         }
 
         runCatching { displayToRelease?.release() }
-        runCatching {
-            readerToClose?.setOnImageAvailableListener(null, null)
-            readerToClose?.close()
+        readerGate.closeActive { reader ->
+            reader.setOnImageAvailableListener(null, null)
+            reader.close()
         }
         if (projectionToStop != null) {
             runCatching { projectionToStop.unregisterCallback(projectionCallback) }
@@ -433,13 +573,15 @@ class ScreenCaptureForegroundService : Service() {
     private fun readDisplayDimensions(): Triple<Int, Int, Int> {
         val densityDpi = resources.configuration.densityDpi.coerceAtLeast(160)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val wm = getSystemService(WindowManager::class.java)
+            val ctx = getOrCreateWindowContext()
+            val wm = ctx?.getSystemService(WindowManager::class.java)
             if (wm != null) {
-                val bounds = wm.currentWindowMetrics.bounds
+                val bounds = wm.maximumWindowMetrics.bounds
+                val ctxDensityDpi = ctx.resources.configuration.densityDpi.takeIf { it > 0 } ?: densityDpi
                 return Triple(
                     bounds.width().coerceAtLeast(1),
                     bounds.height().coerceAtLeast(1),
-                    densityDpi
+                    ctxDensityDpi.coerceAtLeast(160)
                 )
             }
         } else {
@@ -464,6 +606,25 @@ class ScreenCaptureForegroundService : Service() {
             dm.heightPixels.coerceAtLeast(1),
             densityDpi
         )
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun getOrCreateWindowContext(): Context? {
+        windowContext?.let { return it }
+        val displayManager = getSystemService(DisplayManager::class.java) ?: return null
+        val display = displayManager.getDisplay(Display.DEFAULT_DISPLAY) ?: return null
+        val created = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                createWindowContext(display, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
+            } else {
+                createDisplayContext(display).createWindowContext(
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    null
+                )
+            }
+        }.getOrNull()
+        windowContext = created
+        return created
     }
 
     private fun startForegroundNotification() {

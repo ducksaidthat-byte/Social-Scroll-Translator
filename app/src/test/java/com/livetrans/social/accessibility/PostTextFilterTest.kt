@@ -95,4 +95,28 @@ class PostTextFilterTest {
         assertEquals(firstRun[1].id, secondRun[1].id)
         assertNotEquals(firstRun[0].id, firstRun[1].id)
     }
+
+    @Test
+    fun `same-row identical text nodes with equal top and different left produce distinct block IDs`() {
+        val leftNode = NodeSnapshot(
+            text = "今天天气真好",
+            bounds = RectBounds(left = 40, top = 320, right = 480, bottom = 440),
+            className = "TextView",
+            viewIdResourceName = null,
+            isVisibleToUser = true
+        )
+        val rightNode = NodeSnapshot(
+            text = "今天天气真好",
+            bounds = RectBounds(left = 540, top = 320, right = 980, bottom = 440),
+            className = "TextView",
+            viewIdResourceName = null,
+            isVisibleToUser = true
+        )
+
+        val blocks = filter.extractPostBlocks("com.twitter.android", xPkg, listOf(leftNode, rightNode), insets)
+        assertEquals(2, blocks.size)
+        assertNotEquals(blocks[0].id, blocks[1].id)
+        assertTrue(blocks[0].id.endsWith(":320:40"))
+        assertTrue(blocks[1].id.endsWith(":320:540"))
+    }
 }

@@ -60,4 +60,19 @@ class AccessibilityEventBusTest {
         AccessibilityEventBus.removeListener(listener)
         assertFalse(AccessibilityEventBus.hasListeners())
     }
+
+    @Test
+    fun `shouldIgnorePackage ignores self package events and accepts external packages`() {
+        assertTrue(SocialAccessibilityService.shouldIgnorePackage("com.livetrans.social", "com.livetrans.social"))
+        assertFalse(SocialAccessibilityService.shouldIgnorePackage("com.twitter.android", "com.livetrans.social"))
+        assertFalse(SocialAccessibilityService.shouldIgnorePackage("", "com.livetrans.social"))
+    }
+
+    @Test
+    fun `doesRootPackageMatch rejects null blank or switched packages during debounce`() {
+        assertTrue(SocialAccessibilityService.doesRootPackageMatch("com.twitter.android", "com.twitter.android"))
+        assertFalse(SocialAccessibilityService.doesRootPackageMatch("com.android.settings", "com.twitter.android"))
+        assertFalse(SocialAccessibilityService.doesRootPackageMatch(null, "com.twitter.android"))
+        assertFalse(SocialAccessibilityService.doesRootPackageMatch("   ", "com.twitter.android"))
+    }
 }

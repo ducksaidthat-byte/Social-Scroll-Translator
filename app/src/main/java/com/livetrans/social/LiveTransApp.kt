@@ -109,7 +109,8 @@ class LiveTransApp : Application() {
             onChipToggleOriginal = { blockId -> liveSession.onToggleOriginal(blockId) },
             onChipExpandClick = { block ->
                 overlayWindowManager.showDetailPopup(block, isLoadingAi = false, errorMessage = null)
-            }
+            },
+            onPopupDismissed = { liveSession.onDetailPopupDismissed() }
         )
 
         liveSession = LiveTranslationSession(
@@ -164,13 +165,21 @@ class LiveTransApp : Application() {
     fun showFloatingBubble(): Boolean {
         val status = checkPermissionStatus()
         if (!status.overlayEnabled) {
+            _isBubbleShowing.value = false
             return false
         }
-        runOnMain {
+        return if (Looper.myLooper() == Looper.getMainLooper()) {
             floatingBubbleController.show()
-            _isBubbleShowing.value = true
+            val attached = floatingBubbleController.isShowing
+            _isBubbleShowing.value = attached
+            attached
+        } else {
+            runOnMain {
+                floatingBubbleController.show()
+                _isBubbleShowing.value = floatingBubbleController.isShowing
+            }
+            floatingBubbleController.isShowing
         }
-        return true
     }
 
     fun hideFloatingBubble() {
@@ -180,6 +189,22 @@ class LiveTransApp : Application() {
             _isBubbleShowing.value = false
         }
         LiveTransTileService.requestTileRefresh(this)
+    }
+
+    fun onSettingsActivityForegrounded() {
+        liveSession.onSettingsActivityForegrounded()
+    }
+
+    fun syncWithPermissions(overlayEnabled: Boolean, accessibilityEnabled: Boolean) {
+        if (!overlayEnabled) {
+            hideFloatingBubble()
+            return
+        }
+        _isBubbleShowing.value = floatingBubbleController.isShowing
+        if (!accessibilityEnabled && liveSession.isLiveActive.value) {
+            liveSession.setLiveActive(false)
+            LiveTransTileService.requestTileRefresh(this)
+        }
     }
 
     fun toggleLiveTranslation() {
@@ -196,7 +221,10 @@ class LiveTransApp : Application() {
             return
         }
 
-        showFloatingBubble()
+        if (!showFloatingBubble()) {
+            showToast("Không thể hiển thị bong bóng nổi. Vui lòng kiểm tra quyền Vẽ đè ứng dụng khác.")
+            return
+        }
         liveSession.setLiveActive(true)
         LiveTransTileService.requestTileRefresh(this)
 

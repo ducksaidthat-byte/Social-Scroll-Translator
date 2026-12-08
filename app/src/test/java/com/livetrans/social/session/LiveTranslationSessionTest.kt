@@ -694,6 +694,242 @@ class LiveTranslationSessionTest {
         }
     }
 
+    @Test
+    fun `onDetailPopupDismissed cancels in-flight aiRetranslateJob so late AI result never re-opens popup`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val ai = object : AiTranslator {
+            override suspend fun translateSingle(text: String, config: AppConfig, apiKey: String?): AiTranslationOutcome {
+                gate.await()
+                return AiTranslationOutcome.Success("Bản dịch AI muộn", "Slang note")
+            }
+
+            override suspend fun testConnection(config: AppConfig, apiKey: String?): AiTranslationOutcome {
+                return AiTranslationOutcome.Success("OK", null)
+            }
+        }
+        val fakeSink = FakeOverlaySink()
+        val session = createSession(scope = this, aiTranslator = ai, overlaySink = fakeSink)
+        session.setLiveActive(true)
+        session.onAccessibilityScrollOrChange(false, "com.twitter.android", { listOf(chineseNode("绝绝子")) }, defaultInsets())
+        advanceTimeBy(350)
+        val initialBlock = fakeSink.lastRendered.single()
+
+        session.onRequestAiRetranslate(initialBlock)
+        advanceTimeBy(10)
+        assertTrue(fakeSink.popupVisible)
+        assertEquals(true, fakeSink.lastPopupLoading)
+
+        // User dismisses popup while AI is still loading
+        fakeSink.dismissDetailPopup()
+        session.onDetailPopupDismissed()
+        assertFalse(fakeSink.popupVisible)
+
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        assertFalse(fakeSink.popupVisible)
+        assertEquals(TranslationEngine.ML_KIT_OFFLINE, fakeSink.lastRendered.single().engine)
+    }
+
+    @Test
+    fun `switching to non-allowlisted app or scrolling dismisses detail popup and cancels in-flight aiRetranslateJob`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val ai = object : AiTranslator {
+            override suspend fun translateSingle(text: String, config: AppConfig, apiKey: String?): AiTranslationOutcome {
+                gate.await()
+                return AiTranslationOutcome.Success("Bản dịch AI", null)
+            }
+
+            override suspend fun testConnection(config: AppConfig, apiKey: String?): AiTranslationOutcome {
+                return AiTranslationOutcome.Success("OK", null)
+            }
+        }
+        val fakeSink = FakeOverlaySink()
+        val session = createSession(scope = this, aiTranslator = ai, overlaySink = fakeSink)
+        session.setLiveActive(true)
+
+        session.onAccessibilityScrollOrChange(false, "com.twitter.android", { listOf(chineseNode("帖子一")) }, defaultInsets())
+        advanceTimeBy(350)
+        session.onRequestAiRetranslate(fakeSink.lastRendered.single())
+        advanceTimeBy(10)
+        assertTrue(fakeSink.popupVisible)
+
+        // Switch to non-allowlisted app -> popup dismissed & AI job cancelled
+        session.onAccessibilityScrollOrChange(false, "com.android.settings", { emptyList() }, defaultInsets())
+        assertFalse(fakeSink.popupVisible)
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertFalse(fakeSink.popupVisible)
+
+        // Now repeat with scroll in allowlisted app
+        val scrollGate = CompletableDeferred<Unit>()
+        val scrollAi = object : AiTranslator {
+            override suspend fun translateSingle(text: String, config: AppConfig, apiKey: String?): AiTranslationOutcome {
+                scrollGate.await()
+                return AiTranslationOutcome.Success("AI sau cuộn", null)
+            }
+
+            override suspend fun testConnection(config: AppConfig, apiKey: String?): AiTranslationOutcome {
+                return AiTranslationOutcome.Success("OK", null)
+            }
+        }
+        val sink2 = FakeOverlaySink()
+        val session2 = createSession(scope = this, aiTranslator = scrollAi, overlaySink = sink2)
+        session2.setLiveActive(true)
+        session2.onAccessibilityScrollOrChange(false, "com.twitter.android", { listOf(chineseNode("帖子二")) }, defaultInsets())
+        advanceTimeBy(350)
+        session2.onRequestAiRetranslate(sink2.lastRendered.single())
+        advanceTimeBy(10)
+        assertTrue(sink2.popupVisible)
+
+        session2.onAccessibilityScrollOrChange(true, "com.twitter.android", { emptyList() }, defaultInsets())
+        assertFalse(sink2.popupVisible)
+        scrollGate.complete(Unit)
+        advanceUntilIdle()
+        assertFalse(sink2.popupVisible)
+    }
+
+    @Test
+    fun `onSettingsActivityForegrounded hides cards, dismisses popup, and cancels in-flight jobs while preserving isLiveActive`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val ai = object : AiTranslator {
+            override suspend fun translateSingle(text: String, config: AppConfig, apiKey: String?): AiTranslationOutcome {
+                gate.await()
+                return AiTranslationOutcome.Success("AI muộn", null)
+            }
+
+            override suspend fun testConnection(config: AppConfig, apiKey: String?): AiTranslationOutcome {
+                return AiTranslationOutcome.Success("OK", null)
+            }
+        }
+        val fakeSink = FakeOverlaySink()
+        val session = createSession(scope = this, aiTranslator = ai, overlaySink = fakeSink)
+        session.setLiveActive(true)
+
+        session.onAccessibilityScrollOrChange(false, "com.twitter.android", { listOf(chineseNode("今天天气真好")) }, defaultInsets())
+        advanceTimeBy(350)
+        assertTrue(fakeSink.cardsVisible)
+
+        session.onRequestAiRetranslate(fakeSink.lastRendered.single())
+        advanceTimeBy(10)
+        assertTrue(fakeSink.popupVisible)
+
+        session.onSettingsActivityForegrounded()
+        assertFalse(fakeSink.cardsVisible)
+        assertFalse(fakeSink.popupVisible)
+        assertTrue(session.isLiveActive.value)
+
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertFalse(fakeSink.cardsVisible)
+        assertFalse(fakeSink.popupVisible)
+    }
+
+    @Test
+    fun `non-scroll settle with OCR enabled hides visible cards before calling captureOcrBlocks`() = runTest {
+        val fakeSink = FakeOverlaySink()
+        var cardsWereHiddenDuringOcrCapture: Boolean? = null
+        val session = createSession(
+            scope = this,
+            config = AppConfig(imageOcrEnabled = true),
+            overlaySink = fakeSink,
+            captureOcr = {
+                cardsWereHiddenDuringOcrCapture = !fakeSink.cardsVisible
+                listOf(
+                    ScreenTextBlock(
+                        id = "ocr-1",
+                        text = "图片里的文字",
+                        bounds = RectBounds(100, 700, 850, 900),
+                        source = TextSource.IMAGE_OCR,
+                        packageName = "com.twitter.android"
+                    )
+                )
+            }
+        )
+        session.setLiveActive(true)
+
+        // First settle renders cards
+        session.onAccessibilityScrollOrChange(false, "com.twitter.android", { listOf(chineseNode("第一帖")) }, defaultInsets())
+        advanceTimeBy(350)
+        assertTrue(fakeSink.cardsVisible)
+        cardsWereHiddenDuringOcrCapture = null
+
+        // Second non-scroll settle triggers OCR -> cards must be hidden right before captureOcrBlocks runs
+        session.onAccessibilityScrollOrChange(false, "com.twitter.android", { listOf(chineseNode("第二帖")) }, defaultInsets())
+        advanceTimeBy(350)
+
+        assertEquals(true, cardsWereHiddenDuringOcrCapture)
+        assertTrue(fakeSink.cardsVisible)
+        assertEquals(listOf("第二帖", "图片里的文字"), fakeSink.lastRendered.map { it.block.text })
+    }
+
+    @Test
+    fun `hideCardsIfCaptureValid cancels in-flight oneShotAiJob when new settle yields zero blocks`() = runTest {
+        val aiGate = CompletableDeferred<Unit>()
+        val ai = object : AiTranslator {
+            override suspend fun translateSingle(text: String, config: AppConfig, apiKey: String?): AiTranslationOutcome {
+                aiGate.await()
+                return AiTranslationOutcome.Success("AI:$text", null)
+            }
+
+            override suspend fun testConnection(config: AppConfig, apiKey: String?): AiTranslationOutcome {
+                return AiTranslationOutcome.Success("OK", null)
+            }
+        }
+        val fakeSink = FakeOverlaySink()
+        val session = createSession(scope = this, aiTranslator = ai, overlaySink = fakeSink)
+        session.setLiveActive(true)
+
+        session.onAccessibilityScrollOrChange(false, "com.twitter.android", { listOf(chineseNode("旧帖子")) }, defaultInsets())
+        advanceTimeBy(350)
+        assertTrue(fakeSink.cardsVisible)
+
+        // Start one-shot AI batch while on screen
+        session.onRequestOneShotScreenAi()
+        advanceTimeBy(10)
+
+        // Non-scroll content update settles with empty nodes -> hideCardsIfCaptureValid runs
+        session.onAccessibilityScrollOrChange(false, "com.twitter.android", { emptyList() }, defaultInsets())
+        advanceTimeBy(350)
+        assertFalse(fakeSink.cardsVisible)
+
+        // Late AI batch finishes -> must NOT render stale cards
+        val rendersAfterHide = fakeSink.renderCount
+        aiGate.complete(Unit)
+        advanceUntilIdle()
+        assertFalse(fakeSink.cardsVisible)
+        assertEquals(rendersAfterHide, fakeSink.renderCount)
+    }
+
+    @Test
+    fun `exception from getApiKey or coordinator during AI triggers shows Vietnamese error without sticking or crashing`() = runTest {
+        val fakeSink = FakeOverlaySink()
+        val session = createSession(
+            scope = this,
+            getApiKey = { throw RuntimeException("Keystore unavailable") },
+            overlaySink = fakeSink
+        )
+        session.setLiveActive(true)
+        session.onAccessibilityScrollOrChange(false, "com.twitter.android", { listOf(chineseNode("绝绝子")) }, defaultInsets())
+        advanceTimeBy(350)
+        val renderedBlock = fakeSink.lastRendered.single()
+
+        session.onRequestAiRetranslate(renderedBlock)
+        advanceUntilIdle()
+
+        assertTrue(fakeSink.popupVisible)
+        assertEquals(false, fakeSink.lastPopupLoading)
+        assertFalse(fakeSink.lastPopupError.isNullOrBlank())
+
+        val toastsBeforeOneShot = fakeSink.hintToastCount
+        session.onRequestOneShotScreenAi()
+        advanceUntilIdle()
+
+        assertTrue(fakeSink.hintToastCount > toastsBeforeOneShot)
+        assertFalse(fakeSink.lastHintToast.isNullOrBlank())
+        assertEquals(TranslationEngine.ML_KIT_OFFLINE, fakeSink.lastRendered.single().engine)
+    }
+
     private fun createSession(
         scope: TestScope,
         config: AppConfig = AppConfig(),

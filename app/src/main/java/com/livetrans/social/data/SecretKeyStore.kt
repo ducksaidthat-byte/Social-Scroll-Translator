@@ -6,6 +6,7 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.security.ProviderException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -58,6 +59,8 @@ class AndroidKeystoreSecretStore(context: Context) : SecretKeyStore {
                 String(cipher.doFinal(ciphertext), Charsets.UTF_8)
             } catch (_: GeneralSecurityException) {
                 clearApiKeyLocked()
+                null
+            } catch (_: ProviderException) {
                 null
             } catch (_: IllegalArgumentException) {
                 clearApiKeyLocked()

@@ -34,7 +34,7 @@ class PostTextFilter {
                 continue
             }
 
-            val id = "$packageName:${normalized.hashCode()}:${node.bounds.top}"
+            val id = "$packageName:${normalized.hashCode()}:${node.bounds.top}:${node.bounds.left}"
             result.add(
                 ScreenTextBlock(
                     id = id,

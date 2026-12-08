@@ -191,7 +191,7 @@ class AiTranslationClient(
                     put("temperature", 0.2)
                     put("responseMimeType", "application/json")
                     val cleanModel = model.removePrefix("models/").lowercase(Locale.ROOT)
-                    if (cleanModel.startsWith("gemini-2.5-")) {
+                    if (cleanModel.startsWith("gemini-2.5-flash")) {
                         put("thinkingConfig", buildJsonObject {
                             put("thinkingBudget", 0)
                         })

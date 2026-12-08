@@ -13,6 +13,7 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.annotation.RequiresApi
+import androidx.annotation.VisibleForTesting
 import com.livetrans.social.model.RectBounds
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -95,6 +96,9 @@ class SocialAccessibilityService : AccessibilityService() {
     @Volatile
     private var windowContext: Context? = null
 
+    @VisibleForTesting
+    internal var rootNodeProviderForTest: (() -> AccessibilityNodeInfo?)? = null
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         AccessibilityEventBus.attachService(this)
@@ -128,17 +132,24 @@ class SocialAccessibilityService : AccessibilityService() {
 
         if (!AccessibilityEventBus.hasListeners()) return
 
-        val packageName = event.packageName?.toString()?.takeIf { it.isNotBlank() }
-            ?: resolveActivePackageName()
-            ?: return
+        val selfPackage = this.packageName
+        val rawEventPkg = event.packageName?.toString()?.takeIf { it.isNotBlank() }
+        if (rawEventPkg != null && shouldIgnorePackage(rawEventPkg, selfPackage)) {
+            return
+        }
+
+        val resolvedPackage = rawEventPkg ?: resolveActivePackageName() ?: return
+        if (shouldIgnorePackage(resolvedPackage, selfPackage)) {
+            return
+        }
 
         val isScroll = eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED
         val insets = readScreenInsets()
 
         AccessibilityEventBus.dispatchEvent(
             isScroll = isScroll,
-            packageName = packageName,
-            nodesProvider = { extractCurrentWindowNodes() },
+            packageName = resolvedPackage,
+            nodesProvider = { extractCurrentWindowNodes(resolvedPackage) },
             insets = insets
         )
     }
@@ -170,10 +181,13 @@ class SocialAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun extractCurrentWindowNodes(): List<NodeSnapshot> {
+    private fun extractCurrentWindowNodes(expectedPackageName: String): List<NodeSnapshot> {
         val root = safeRootInActiveWindow() ?: return emptyList()
         val nodes = ArrayList<NodeSnapshot>()
         try {
+            if (!doesRootPackageMatch(root.packageName?.toString(), expectedPackageName)) {
+                return emptyList()
+            }
             collectNodes(root, depth = 0, out = nodes, tempRect = Rect(), recycleRootHere = false)
         } finally {
             recycleSafely(root)
@@ -182,6 +196,7 @@ class SocialAccessibilityService : AccessibilityService() {
     }
 
     private fun safeRootInActiveWindow(): AccessibilityNodeInfo? {
+        rootNodeProviderForTest?.let { return it() }
         return try {
             rootInActiveWindow
         } catch (_: SecurityException) {
@@ -319,8 +334,18 @@ class SocialAccessibilityService : AccessibilityService() {
         return if (resId > 0) resources.getDimensionPixelSize(resId) else 0
     }
 
-    private companion object {
-        const val MAX_TREE_DEPTH = 64
-        const val MAX_NODE_COUNT = 2000
+    internal companion object {
+        private const val MAX_TREE_DEPTH = 64
+        private const val MAX_NODE_COUNT = 2000
+
+        /** Ignore events emitted by our own overlay/popup/activity package to prevent feedback loops. */
+        internal fun shouldIgnorePackage(eventPackage: String, selfPackage: String): Boolean {
+            return eventPackage.isNotEmpty() && eventPackage == selfPackage
+        }
+
+        /** Guard delayed node extraction against window transitions during debounce. */
+        internal fun doesRootPackageMatch(rootPackage: String?, expectedPackage: String): Boolean {
+            return !rootPackage.isNullOrBlank() && rootPackage == expectedPackage
+        }
     }
 }

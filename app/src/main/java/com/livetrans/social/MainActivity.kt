@@ -205,7 +205,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        settingsViewModel.refreshPermissions(app.checkPermissionStatus())
+        app.onSettingsActivityForegrounded()
+        val permissions = app.checkPermissionStatus()
+        app.syncWithPermissions(
+            overlayEnabled = permissions.overlayEnabled,
+            accessibilityEnabled = permissions.accessibilityEnabled
+        )
+        settingsViewModel.refreshPermissions(permissions)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

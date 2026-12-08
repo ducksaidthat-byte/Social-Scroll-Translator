@@ -1,5 +1,6 @@
 package com.livetrans.social.ocr
 
+import com.livetrans.social.accessibility.ScreenInsets
 import com.livetrans.social.model.RectBounds
 import com.livetrans.social.model.ScreenTextBlock
 import com.livetrans.social.model.TextSource
@@ -44,5 +45,52 @@ class OcrRegionDeduplicatorTest {
             emptyList()
         )
         assertEquals(listOf(validOcr), kept)
+    }
+
+    @Test
+    fun `drops OCR blocks outside statusBarHeight and navBarHeight insets`() {
+        val insets = ScreenInsets(
+            screenWidth = 1080,
+            screenHeight = 2400,
+            statusBarHeight = 90,
+            navBarHeight = 140
+        )
+        val statusBarOcr = ScreenTextBlock("o-top", "StatusText", RectBounds(20, 10, 220, 70), TextSource.IMAGE_OCR, "com.twitter.android")
+        val navBarOcr = ScreenTextBlock("o-bot", "NavText", RectBounds(200, 2270, 500, 2360), TextSource.IMAGE_OCR, "com.twitter.android")
+        val offscreenOcr = ScreenTextBlock("o-off", "OffScreen", RectBounds(1100, 400, 1400, 500), TextSource.IMAGE_OCR, "com.twitter.android")
+        val validMeme = ScreenTextBlock("o-ok", "图片里的文字", RectBounds(80, 500, 900, 750), TextSource.IMAGE_OCR, "com.twitter.android")
+
+        val kept = OcrRegionDeduplicator().filterNonOverlapping(
+            ocrBlocks = listOf(statusBarOcr, navBarOcr, offscreenOcr, validMeme),
+            accessibilityBlocks = emptyList(),
+            insets = insets
+        )
+        assertEquals(listOf(validMeme), kept)
+    }
+
+    @Test
+    fun `drops OCR status bar clocks, tiny 1-char icons, and own floating bubble labels`() {
+        val insets = ScreenInsets(1080, 2400, statusBarHeight = 90, navBarHeight = 140)
+        val noiseBlocks = listOf(
+            ScreenTextBlock("clk1", "16:45", RectBounds(30, 120, 150, 170), TextSource.IMAGE_OCR, "com.twitter.android"),
+            ScreenTextBlock("clk2", "9:41 AM", RectBounds(30, 180, 180, 230), TextSource.IMAGE_OCR, "com.twitter.android"),
+            ScreenTextBlock("icon1", "A", RectBounds(50, 300, 90, 340), TextSource.IMAGE_OCR, "com.twitter.android"),
+            ScreenTextBlock("icon2", "赞", RectBounds(50, 350, 95, 395), TextSource.IMAGE_OCR, "com.twitter.android"),
+            ScreenTextBlock("icon3", "★", RectBounds(50, 400, 95, 445), TextSource.IMAGE_OCR, "com.twitter.android"),
+            ScreenTextBlock("bub1", "Dịch", RectBounds(920, 800, 1060, 850), TextSource.IMAGE_OCR, "com.twitter.android"),
+            ScreenTextBlock("bub2", "LIVE", RectBounds(920, 850, 1060, 890), TextSource.IMAGE_OCR, "com.twitter.android"),
+            ScreenTextBlock("bub3", "LIVE+OCR", RectBounds(920, 850, 1060, 890), TextSource.IMAGE_OCR, "com.twitter.android"),
+            ScreenTextBlock("bub4", "•••", RectBounds(920, 890, 1060, 930), TextSource.IMAGE_OCR, "com.twitter.android"),
+            ScreenTextBlock("bub5", "Dịch\nLIVE+OCR\n•••", RectBounds(920, 800, 1060, 940), TextSource.IMAGE_OCR, "com.twitter.android")
+        )
+        val realMeme = ScreenTextBlock("meme", "搞笑配文", RectBounds(100, 500, 800, 620), TextSource.IMAGE_OCR, "com.twitter.android")
+        val englishMeme = ScreenTextBlock("meme2", "Watch live stream", RectBounds(100, 660, 800, 740), TextSource.IMAGE_OCR, "com.twitter.android")
+
+        val kept = OcrRegionDeduplicator().filterNonOverlapping(
+            ocrBlocks = noiseBlocks + listOf(realMeme, englishMeme),
+            accessibilityBlocks = emptyList(),
+            insets = insets
+        )
+        assertEquals(listOf(realMeme, englishMeme), kept)
     }
 }

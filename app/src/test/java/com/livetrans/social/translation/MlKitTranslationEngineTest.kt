@@ -77,6 +77,22 @@ class MlKitTranslationEngineTest {
         assertEquals("und", engine.identifyLanguage("12345"))
     }
 
+    @Test
+    fun `isModelDownloaded requires both source and target vi model for non-vi languages`() = runTest {
+        val backend = FakeMlKitBackend(downloaded = mutableSetOf("zh"))
+        val engine = MlKitTranslationEngine(backend)
+
+        // zh alone without vi cannot translate offline -> must report false
+        assertFalse(engine.isModelDownloaded("zh"))
+        assertFalse(engine.isModelDownloaded("vi"))
+
+        // Once vi is also downloaded, zh reports true while missing ja remains false
+        backend.downloaded.add("vi")
+        assertTrue(engine.isModelDownloaded("zh"))
+        assertTrue(engine.isModelDownloaded("vi"))
+        assertFalse(engine.isModelDownloaded("ja"))
+    }
+
     private class FakeMlKitBackend(
         val downloaded: MutableSet<String> = mutableSetOf(),
         private val identifiedLang: String = "zh"

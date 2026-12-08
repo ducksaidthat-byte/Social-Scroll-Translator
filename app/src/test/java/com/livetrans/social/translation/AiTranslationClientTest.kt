@@ -335,6 +335,46 @@ class AiTranslationClientTest {
         assertEquals(0, thinkingBudget)
     }
 
+    @Test
+    fun `omits thinkingBudget 0 on gemini-2_5-pro while preserving response format`() = runTest {
+        var capturedBodyText: String? = null
+        val client = clientWithInterceptor { chain ->
+            val buffer = Buffer()
+            chain.request().body?.writeTo(buffer)
+            capturedBodyText = buffer.readUtf8()
+            jsonResponse(
+                chain.request(),
+                200,
+                """
+                {
+                  "candidates": [
+                    {
+                      "content": {
+                        "parts": [
+                          { "text": "{\"translation\":\"Bản dịch Pro\",\"slang_note\":null}" }
+                        ]
+                      }
+                    }
+                  ]
+                }
+                """.trimIndent()
+            )
+        }
+
+        val outcome = client.translateSingle(
+            text = "绝绝子",
+            config = AppConfig(aiProvider = AiProvider.GEMINI, aiModel = "models/gemini-2.5-pro"),
+            apiKey = "gm-key"
+        )
+
+        assertTrue(outcome is AiTranslationOutcome.Success)
+        assertEquals("Bản dịch Pro", (outcome as AiTranslationOutcome.Success).translatedText)
+
+        val requestJson = Json.parseToJsonElement(capturedBodyText!!).jsonObject
+        val generationConfig = requestJson["generationConfig"]!!.jsonObject
+        assertNull(generationConfig["thinkingConfig"])
+    }
+
     private fun throwingBody(error: IOException, onClose: () -> Unit): ResponseBody {
         return object : ResponseBody() {
             override fun contentType() = "application/json".toMediaType()
