@@ -8,6 +8,7 @@ import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -56,6 +57,51 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlin.math.hypot
 
+internal enum class BubbleTapAction {
+    CONSUME_MENU_DISMISSAL,
+    TOGGLE_FAN_MENU,
+    TOGGLE_LIVE
+}
+
+internal class BubbleGestureStateMachine(
+    private val sameGestureOutsideWindowMs: Long = 80L
+) {
+    private var lastOutsideDismissTimeMs: Long = Long.MIN_VALUE
+    private var suppressTapForMenuDismissal: Boolean = false
+
+    fun onMenuDismissedByOutsideTouch(nowMs: Long) {
+        lastOutsideDismissTimeMs = nowMs
+    }
+
+    fun onBubbleTouchDown(nowMs: Long, isMenuCurrentlyOpen: Boolean) {
+        val elapsedSinceOutside = if (lastOutsideDismissTimeMs == Long.MIN_VALUE) {
+            Long.MAX_VALUE
+        } else {
+            nowMs - lastOutsideDismissTimeMs
+        }
+        val dismissedJustBeforeDown = elapsedSinceOutside in 0L..sameGestureOutsideWindowMs
+        suppressTapForMenuDismissal = isMenuCurrentlyOpen || dismissedJustBeforeDown
+        if (dismissedJustBeforeDown) {
+            lastOutsideDismissTimeMs = Long.MIN_VALUE
+        }
+    }
+
+    fun onBubbleTapUp(tappedMenuZone: Boolean, isMenuCurrentlyOpen: Boolean): BubbleTapAction {
+        val shouldConsume = suppressTapForMenuDismissal || isMenuCurrentlyOpen
+        suppressTapForMenuDismissal = false
+        lastOutsideDismissTimeMs = Long.MIN_VALUE
+        return when {
+            shouldConsume -> BubbleTapAction.CONSUME_MENU_DISMISSAL
+            tappedMenuZone -> BubbleTapAction.TOGGLE_FAN_MENU
+            else -> BubbleTapAction.TOGGLE_LIVE
+        }
+    }
+
+    fun onBubbleDragOrCancel() {
+        suppressTapForMenuDismissal = false
+    }
+}
+
 /**
  * Edge-snapping, idle-dimming floating bubble controller with quick live toggle (single tap)
  * and a compact fan menu (long press or menu dots tap) for OCR toggle, 1-shot AI screen
@@ -73,6 +119,7 @@ class FloatingBubbleController(
     private val windowManager: WindowManager? = OverlayWindowSupport.resolveWindowManager(overlayContext)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val stateLock = Any()
+    private val gestureStateMachine = BubbleGestureStateMachine()
 
     private var bubbleView: BubbleRootView? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
@@ -212,6 +259,7 @@ class FloatingBubbleController(
         snapAnimator?.cancel()
         snapAnimator = null
         bubbleView?.animate()?.cancel()
+        gestureStateMachine.onBubbleDragOrCancel()
         dismissFanMenu()
         val view = bubbleView
         if (isBubbleAttached && view != null) {
@@ -238,6 +286,7 @@ class FloatingBubbleController(
         val longPressRunnable = Runnable {
             if (!isDragging && isBubbleAttached) {
                 longPressTriggered = true
+                gestureStateMachine.onBubbleDragOrCancel()
                 view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 toggleFanMenu()
             }
@@ -249,6 +298,10 @@ class FloatingBubbleController(
                 MotionEvent.ACTION_DOWN -> {
                     cancelIdleDimAndSnap()
                     view.alpha = 1.0f
+                    gestureStateMachine.onBubbleTouchDown(
+                        nowMs = SystemClock.uptimeMillis(),
+                        isMenuCurrentlyOpen = menuHostView != null
+                    )
                     downRawX = event.rawX
                     downRawY = event.rawY
                     downLocalY = event.y
@@ -266,6 +319,7 @@ class FloatingBubbleController(
                     if (!isDragging && hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
                         isDragging = true
                         mainHandler.removeCallbacks(longPressRunnable)
+                        gestureStateMachine.onBubbleDragOrCancel()
                         dismissFanMenu()
                     }
                     if (isDragging) {
@@ -286,19 +340,24 @@ class FloatingBubbleController(
                         return@setOnTouchListener true
                     }
                     if (isDragging) {
+                        gestureStateMachine.onBubbleDragOrCancel()
                         snapToNearestEdge(params, view)
                         scheduleIdleDim()
                     } else {
                         v.performClick()
                         val tappedMenuZone = view.height > 0 && downLocalY >= view.menuTapThresholdY()
-                        if (tappedMenuZone) {
-                            toggleFanMenu()
-                        } else if (menuHostView != null) {
-                            dismissFanMenu()
-                            scheduleIdleDim()
-                        } else {
-                            onToggleLive()
-                            scheduleIdleDim()
+                        when (gestureStateMachine.onBubbleTapUp(tappedMenuZone, menuHostView != null)) {
+                            BubbleTapAction.CONSUME_MENU_DISMISSAL -> {
+                                if (menuHostView != null) {
+                                    dismissFanMenu()
+                                }
+                                scheduleIdleDim()
+                            }
+                            BubbleTapAction.TOGGLE_FAN_MENU -> toggleFanMenu()
+                            BubbleTapAction.TOGGLE_LIVE -> {
+                                onToggleLive()
+                                scheduleIdleDim()
+                            }
                         }
                     }
                     true
@@ -306,6 +365,7 @@ class FloatingBubbleController(
 
                 MotionEvent.ACTION_CANCEL -> {
                     mainHandler.removeCallbacks(longPressRunnable)
+                    gestureStateMachine.onBubbleDragOrCancel()
                     if (isDragging) {
                         snapToNearestEdge(params, view)
                     }
@@ -397,6 +457,7 @@ class FloatingBubbleController(
 
         val owner = OverlayLifecycleOwner()
         val host = FanMenuHostLayout(overlayContext) {
+            gestureStateMachine.onMenuDismissedByOutsideTouch(SystemClock.uptimeMillis())
             dismissFanMenu()
             scheduleIdleDim()
         }

@@ -104,6 +104,19 @@ interface OverlaySink {
     fun showHintToast(messageVi: String)
 }
 
+internal fun findFittingMaxLines(
+    availHeight: Float,
+    lineSpacingPx: Float,
+    measureHeightAtMaxLines: (Int) -> Int
+): Int {
+    val safeLineSpacing = lineSpacingPx.coerceAtLeast(1f)
+    var maxLines = (availHeight / safeLineSpacing).toInt().coerceAtLeast(1)
+    while (maxLines > 1 && measureHeightAtMaxLines(maxLines) > availHeight) {
+        maxLines--
+    }
+    return maxLines
+}
+
 internal data class ScreenMetricsSnapshot(
     val width: Int,
     val height: Int,
@@ -512,8 +525,8 @@ class OverlayWindowManager(
             blocks = validBlocks,
             screenWidth = metrics.width,
             screenHeight = metrics.height,
-            fontScale = appearance.fontScale,
-            density = metrics.density * metrics.fontScale
+            fontScale = appearance.fontScale * metrics.fontScale,
+            density = metrics.density
         )
 
         if (specs.isEmpty()) {
@@ -927,25 +940,44 @@ class OverlayWindowManager(
 
                 val paintCopy = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                     textSize = TypedValue.applyDimension(
-                        TypedValue.COMPLEX_UNIT_SP,
+                        TypedValue.COMPLEX_UNIT_DIP,
                         item.spec.fontSizeSp,
                         dm
                     )
                 }
                 val lineSpacing = paintCopy.fontSpacing.coerceAtLeast(paintCopy.textSize * 1.15f)
-                val maxLines = ((availHeight / lineSpacing).toInt()).coerceAtLeast(1)
+                var builtLayout: StaticLayout? = null
+                var builtForLines = 0
+                val fittedLines = findFittingMaxLines(availHeight, lineSpacing) { candidateMaxLines ->
+                    val candidate = buildStaticLayout(item.spec.displayText, paintCopy, availWidth, candidateMaxLines)
+                    builtLayout = candidate
+                    builtForLines = candidateMaxLines
+                    candidate.height
+                }
 
-                val layout = StaticLayout.Builder
-                    .obtain(item.spec.displayText, 0, item.spec.displayText.length, paintCopy, availWidth)
-                    .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                    .setLineSpacing(0f, 1.05f)
-                    .setIncludePad(false)
-                    .setMaxLines(maxLines)
-                    .setEllipsize(TextUtils.TruncateAt.END)
-                    .build()
-
+                val layout = if (builtForLines == fittedLines && builtLayout != null) {
+                    builtLayout!!
+                } else {
+                    buildStaticLayout(item.spec.displayText, paintCopy, availWidth, fittedLines)
+                }
                 cachedLayouts.add(item to layout)
             }
+        }
+
+        private fun buildStaticLayout(
+            text: CharSequence,
+            paint: TextPaint,
+            availWidth: Int,
+            maxLines: Int
+        ): StaticLayout {
+            return StaticLayout.Builder
+                .obtain(text, 0, text.length, paint, availWidth)
+                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                .setLineSpacing(0f, 1.0f)
+                .setIncludePad(false)
+                .setMaxLines(maxLines)
+                .setEllipsize(TextUtils.TruncateAt.END)
+                .build()
         }
     }
 
